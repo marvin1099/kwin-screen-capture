@@ -117,6 +117,8 @@ set(PLUGIN_SOURCES
     src/engine/kwin/permission.cpp
     # engine: direct KWin screencast over Wayland
     src/engine/kwin/screencast-session.cpp
+    # engine: PipeWire frame consumption
+    src/engine/pipewire/consumer.cpp
     # wayland protocol marshalling (generated)
     ${PROTOCOL_SOURCES})
 
