@@ -111,8 +111,7 @@ struct PipeWireConsumer::Impl {
 	pw_stream_events stream_events = {};
 
 	// External event integration (e.g. the Wayland fd on our loop).
-	spa_source external_source = {};
-	bool external_registered = false;
+	spa_source *external_source = nullptr;
 	int external_fd = -1;
 	std::function<bool(std::string *)> external_dispatch;
 
@@ -121,6 +120,10 @@ struct PipeWireConsumer::Impl {
 	uint32_t height = 0;
 	VideoPixelFormat format = VideoPixelFormat::BGRX;
 	std::vector<uint8_t> staging;
+
+	// Diagnostics.
+	uint64_t delivered_frames = 0;
+	uint64_t empty_polls = 0;
 
 	// Delivery plumbing.
 	std::mutex delivery_mutex;
@@ -174,9 +177,10 @@ struct PipeWireConsumer::Impl {
 		if (loop) {
 			pw_thread_loop_stop(loop);
 
-			if (external_registered)
-				pw_loop_destroy_source(pw_thread_loop_get_loop(loop), &external_source);
-			external_registered = false;
+			if (external_source) {
+				pw_loop_destroy_source(pw_thread_loop_get_loop(loop), external_source);
+				external_source = nullptr;
+			}
 
 			if (stream)
 				pw_stream_destroy(stream);
@@ -199,7 +203,7 @@ struct PipeWireConsumer::Impl {
 				  const char *error_message);
 	static void param_changed(void *data, uint32_t id, const struct spa_pod *param);
 	static void process(void *data);
-	static void external_fd_ready(struct spa_source *source);
+	static void external_fd_ready(void *data, int fd, uint32_t mask);
 };
 
 void PipeWireConsumer::Impl::state_changed(void *data, enum pw_stream_state, enum pw_stream_state state,
@@ -288,12 +292,18 @@ void PipeWireConsumer::Impl::process(void *data)
 			pw_stream_queue_buffer(self->stream, latest);
 		latest = candidate;
 	}
-	if (!latest)
+	if (!latest) {
+		if (self->empty_polls++ == 0)
+			log_warning("[pipewire] process fired but no buffer was queued");
 		return;
+	}
 
 	const struct spa_data &plane = latest->buffer->datas[0];
 	if (plane.data == nullptr || plane.chunk->stride <= 0 || plane.chunk->size == 0) {
 		pw_stream_queue_buffer(self->stream, latest);
+		if (self->empty_polls++ == 0)
+			log_warning("[pipewire] buffer unusable: data=%p stride=%d size=%u type=%u", plane.data,
+				    plane.chunk->stride, plane.chunk->size, plane.type);
 		return;
 	}
 
@@ -309,16 +319,23 @@ void PipeWireConsumer::Impl::process(void *data)
 	view.format = self->format;
 	view.timestamp_ns = latest->time != 0 ? latest->time : now_monotonic_ns();
 
+	if (self->delivered_frames++ == 0)
+		log_info("[pipewire] first frame: %ux%u stride=%u bytes=%u type=%u", view.width, view.height,
+			 view.stride, plane.chunk->size, plane.type);
+	else if (self->delivered_frames % 600 == 0)
+		log_info("[pipewire] delivered %llu frames", (unsigned long long)self->delivered_frames);
+
 	self->deliver_frame(view);
 
 	pw_stream_queue_buffer(self->stream, latest);
 }
 
-void PipeWireConsumer::Impl::external_fd_ready(struct spa_source *source)
+void PipeWireConsumer::Impl::external_fd_ready(void *data, int fd, uint32_t mask)
 {
-	auto *self = static_cast<Impl *>(source->data);
+	UNUSED_PARAMETER(fd);
+	auto *self = static_cast<Impl *>(data);
 
-	if (source->rmask & SPA_IO_IN) {
+	if (mask & SPA_IO_IN) {
 		std::string error;
 		if (self->external_dispatch && !self->external_dispatch(&error)) {
 			log_warning("[pipewire] Wayland event pump failed: %s",
@@ -326,7 +343,7 @@ void PipeWireConsumer::Impl::external_fd_ready(struct spa_source *source)
 			self->report_error(error.empty() ? "Wayland event pump failed" : error);
 		}
 	}
-	if (source->rmask & (SPA_IO_ERR | SPA_IO_HUP)) {
+	if (mask & (SPA_IO_ERR | SPA_IO_HUP)) {
 		self->report_error("Wayland socket closed unexpectedly");
 	}
 }
@@ -412,6 +429,17 @@ bool PipeWireConsumer::start(uint32_t node_id, uint64_t object_serial, const Ext
 		// other packed RGB layouts OBS consumes natively.
 		std::array<uint8_t, kPodBufferSize> pod_buffer;
 		struct spa_pod_builder builder = SPA_POD_BUILDER_INIT(pod_buffer.data(), pod_buffer.size());
+
+		// The SPA vararg collector expects POINTERS for fraction
+		// values ("F" case reads struct spa_fraction *), while the
+		// SPA_POD_CHOICE_RANGE_Fraction convenience macro passes them
+		// by value - dereferencing the packed bits crashes. Pass the
+		// raw format string with addresses instead (verified against
+		// the installed libspa).
+		const struct spa_fraction framerate_default = SPA_FRACTION(0, 1);
+		const struct spa_fraction framerate_min = SPA_FRACTION(0, 1);
+		const struct spa_fraction framerate_max = SPA_FRACTION(INT32_MAX, 1);
+
 		const struct spa_pod *params[1];
 		params[0] = static_cast<const struct spa_pod *>(spa_pod_builder_add_object(
 			&builder, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat, SPA_FORMAT_mediaType,
@@ -419,9 +447,7 @@ bool PipeWireConsumer::start(uint32_t node_id, uint64_t object_serial, const Ext
 			SPA_FORMAT_VIDEO_format,
 			SPA_POD_CHOICE_ENUM_Id(4, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA,
 					       SPA_VIDEO_FORMAT_RGBA),
-			SPA_FORMAT_VIDEO_framerate,
-			SPA_POD_CHOICE_RANGE_Fraction(SPA_FRACTION(0, 1), SPA_FRACTION(0, 1),
-						      SPA_FRACTION(INT32_MAX, 1))));
+			SPA_FORMAT_VIDEO_framerate, "?rF", 3, &framerate_default, &framerate_min, &framerate_max));
 
 		constexpr enum pw_stream_flags flags =
 			static_cast<enum pw_stream_flags>(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS);
@@ -435,15 +461,14 @@ bool PipeWireConsumer::start(uint32_t node_id, uint64_t object_serial, const Ext
 
 	// Integrate the Wayland fd so KWin events are dispatched on this thread
 	// while frames flow through the same loop - no second capture thread.
+	// pw_loop_add_io allocates the source internally; a stack-allocated
+	// spa_source passed to pw_loop_add_source is rejected by the epoll
+	// backend (add_source expects loop-owned bookkeeping).
 	if (ok && impl_->external_fd >= 0 && impl_->external_dispatch) {
-		auto *source = &impl_->external_source;
-		memset(source, 0, sizeof(*source));
-		source->func = Impl::external_fd_ready;
-		source->data = impl_.get();
-		source->fd = impl_->external_fd;
-		source->mask = SPA_IO_IN;
-		if (pw_loop_add_source(pw_thread_loop_get_loop(impl_->loop), source)) {
-			impl_->external_registered = true;
+		impl_->external_source = pw_loop_add_io(pw_thread_loop_get_loop(impl_->loop), impl_->external_fd,
+							SPA_IO_IN, false, Impl::external_fd_ready, impl_.get());
+		if (impl_->external_source) {
+			log_info("[pipewire] wayland fd %d integrated into pipewire loop", impl_->external_fd);
 		} else {
 			reason = "failed to register Wayland event source";
 			ok = false;
