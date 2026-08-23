@@ -19,6 +19,7 @@
 
 #include "consumer.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
@@ -31,6 +32,7 @@
 
 extern "C" {
 #include <pipewire/pipewire.h>
+#include <spa/buffer/buffer.h>
 #include <spa/buffer/meta.h>
 #include <spa/param/video/format-utils.h>
 #include <spa/support/system.h>
@@ -41,8 +43,9 @@ namespace obskwin {
 
 namespace {
 
-/// Stack budget for SPA POD builders during negotiation.
-constexpr size_t kPodBufferSize = 1024;
+/// Stack budget for SPA POD builders during negotiation; must absorb three
+/// format objects each carrying potentially long modifier enumerations.
+constexpr size_t kPodBufferSize = 8192;
 
 /// Translate an SPA raw video format into our pixel enum.
 std::optional<VideoPixelFormat> translate_format(uint32_t spa_format)
@@ -57,6 +60,19 @@ std::optional<VideoPixelFormat> translate_format(uint32_t spa_format)
 	default:
 		return std::nullopt;
 	}
+}
+
+uint32_t translate_to_drm_fourcc(VideoPixelFormat format)
+{
+	switch (format) {
+	case VideoPixelFormat::BGRX:
+		return kDrmFormatXrgb8888;
+	case VideoPixelFormat::BGRA:
+		return kDrmFormatArgb8888;
+	case VideoPixelFormat::RGBA:
+		return kDrmFormatAbgr8888;
+	}
+	return 0;
 }
 
 const char *format_name(VideoPixelFormat format)
@@ -119,6 +135,11 @@ struct PipeWireConsumer::Impl {
 	uint32_t width = 0;
 	uint32_t height = 0;
 	VideoPixelFormat format = VideoPixelFormat::BGRX;
+	// DMA-BUF negotiation result; dmabuf_negotiated is only true when the
+	// compositor accepted a format object carrying modifier candidates.
+	bool dmabuf_negotiated = false;
+	uint32_t drm_format = 0;
+	uint64_t drm_modifier = kDrmModifierInvalid;
 
 	// Newest dequeued buffer, held until the next process cycle so frames
 	// can be handed upstream without any staging copy. Returned to the
@@ -278,12 +299,24 @@ void PipeWireConsumer::Impl::param_changed(void *data, uint32_t id, const struct
 	self->width = info.size.width;
 	self->height = info.size.height;
 	self->format = *negotiated;
-	log_info("[pipewire] format %s, %ux%u, framerate %d/%d", format_name(self->format), self->width, self->height,
-		 info.framerate.num, info.framerate.denom);
+	self->drm_format = translate_to_drm_fourcc(self->format);
+	self->dmabuf_negotiated = spa_pod_find_prop(param, nullptr, SPA_FORMAT_VIDEO_modifier) != nullptr;
+	self->drm_modifier = self->dmabuf_negotiated ? info.modifier : kDrmModifierInvalid;
 
-	// Accept SHM buffers only: DMA-BUF consumption would require EGL import
-	// plumbing, and restricting data types forces memfd allocation.
-	const uint32_t buffer_types = 1u << SPA_DATA_MemPtr;
+	if (self->dmabuf_negotiated) {
+		log_info("[pipewire] format %s, %ux%u, framerate %d/%d, dmabuf modifier 0x%llx",
+			 format_name(self->format), self->width, self->height, info.framerate.num, info.framerate.denom,
+			 (unsigned long long)self->drm_modifier);
+	} else {
+		log_info("[pipewire] format %s, %ux%u, framerate %d/%d, shared memory only", format_name(self->format),
+			 self->width, self->height, info.framerate.num, info.framerate.denom);
+	}
+
+	// Accept shared memory always; DMA-BUF only when the compositor fixed
+	// a modifier-bearing format, i.e. it may hand out GPU buffers.
+	uint32_t buffer_types = 1u << SPA_DATA_MemPtr;
+	if (self->dmabuf_negotiated)
+		buffer_types |= 1u << SPA_DATA_DmaBuf;
 
 	std::array<uint8_t, kPodBufferSize> pod_buffer;
 	struct spa_pod_builder builder = SPA_POD_BUILDER_INIT(pod_buffer.data(), pod_buffer.size());
@@ -323,27 +356,57 @@ void PipeWireConsumer::Impl::process(void *data)
 		return;
 	}
 
-	const struct spa_data &plane = self->held_buffer->buffer->datas[0];
-	if (plane.data == nullptr || plane.chunk->stride <= 0 || plane.chunk->size == 0) {
-		pw_stream_queue_buffer(self->stream, self->held_buffer);
-		self->held_buffer = nullptr;
-		if (self->empty_polls++ == 0)
-			log_warning("[pipewire] buffer unusable: data=%p stride=%d size=%u type=%u", plane.data,
-				    plane.chunk->stride, plane.chunk->size, plane.type);
-		return;
-	}
+	const struct spa_buffer &buffer = *self->held_buffer->buffer;
+	const struct spa_data &plane = buffer.datas[0];
 
 	VideoFrameView view;
-	view.data = plane.data;
-	view.stride = static_cast<uint32_t>(plane.chunk->stride);
 	view.width = self->width;
 	view.height = self->height;
 	view.format = self->format;
 	view.timestamp_ns = now_monotonic_ns();
 
+	if (plane.type == SPA_DATA_DmaBuf) {
+		const uint32_t planes = std::min<uint32_t>(buffer.n_datas, 4);
+		bool usable = planes > 0;
+		for (uint32_t p = 0; p < planes; ++p) {
+			const struct spa_data &part = buffer.datas[p];
+			if (part.fd < 0 || part.chunk->stride <= 0 ||
+			    (part.chunk->flags & SPA_CHUNK_FLAG_CORRUPTED) != 0) {
+				usable = false;
+				break;
+			}
+			view.dmabuf_fds[p] = part.fd;
+			view.dmabuf_strides[p] = static_cast<uint32_t>(part.chunk->stride);
+			view.dmabuf_offsets[p] = part.chunk->offset;
+		}
+		if (!usable) {
+			pw_stream_queue_buffer(self->stream, self->held_buffer);
+			self->held_buffer = nullptr;
+			if (self->empty_polls++ == 0)
+				log_warning("[pipewire] unusable dmabuf frame");
+			return;
+		}
+		view.dmabuf_planes = planes;
+		view.drm_format = self->drm_format;
+		view.drm_modifier = self->drm_modifier;
+	} else {
+		if (plane.data == nullptr || plane.chunk->stride <= 0 || plane.chunk->size == 0 ||
+		    (plane.chunk->flags & SPA_CHUNK_FLAG_CORRUPTED) != 0) {
+			pw_stream_queue_buffer(self->stream, self->held_buffer);
+			self->held_buffer = nullptr;
+			if (self->empty_polls++ == 0)
+				log_warning("[pipewire] buffer unusable: data=%p stride=%d size=%u type=%u", plane.data,
+					    plane.chunk->stride, plane.chunk->size, plane.type);
+			return;
+		}
+		view.data = plane.data;
+		view.stride = static_cast<uint32_t>(plane.chunk->stride);
+	}
+
 	if (self->delivered_frames++ == 0)
-		log_info("[pipewire] first frame: %ux%u stride=%u bytes=%u type=%u", view.width, view.height,
-			 view.stride, plane.chunk->size, plane.type);
+		log_info("[pipewire] first frame: %ux%u stride=%u type=%u planes=%u modifier=0x%llx", view.width,
+			 view.height, view.stride, plane.type, view.dmabuf_planes,
+			 (unsigned long long)view.drm_modifier);
 
 	const uint64_t now = now_monotonic_ns();
 	if (self->last_delivered_ns) {
@@ -391,8 +454,9 @@ PipeWireConsumer::~PipeWireConsumer()
 	stop();
 }
 
-bool PipeWireConsumer::start(uint32_t node_id, uint64_t object_serial, const ExternalEventSource &external,
-			     FrameCallback on_frame, ErrorCallback on_error, std::string *error_out)
+bool PipeWireConsumer::start(uint32_t node_id, uint64_t object_serial, const StreamFormatCapabilities &caps,
+			     const ExternalEventSource &external, FrameCallback on_frame, ErrorCallback on_error,
+			     std::string *error_out)
 {
 	ensure_pipewire_initialized();
 
@@ -461,8 +525,18 @@ bool PipeWireConsumer::start(uint32_t node_id, uint64_t object_serial, const Ext
 		events.process = Impl::process;
 		pw_stream_add_listener(impl_->stream, &impl_->stream_hooks, &events, impl_.get());
 
-		// Offer BGRx first (KWin's native swapchain layout), then the
-		// other packed RGB layouts OBS consumes natively.
+		// Offer one EnumFormat object per pixel layout, in preference
+		// order: KWin's native BGRx first. Formats with a non-empty
+		// modifier list carry a modifier enumeration so the compositor
+		// may allocate GPU buffers we can import; the others fall back
+		// to shared memory.
+		const std::vector<uint64_t> *modifier_lists[3] = {
+			caps.allow_dmabuf ? &caps.bgrx_modifiers : nullptr,
+			caps.allow_dmabuf ? &caps.bgra_modifiers : nullptr,
+			caps.allow_dmabuf ? &caps.rgba_modifiers : nullptr,
+		};
+		const uint32_t spa_formats[3] = {SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_RGBA};
+
 		std::array<uint8_t, kPodBufferSize> pod_buffer;
 		struct spa_pod_builder builder = SPA_POD_BUILDER_INIT(pod_buffer.data(), pod_buffer.size());
 
@@ -476,20 +550,45 @@ bool PipeWireConsumer::start(uint32_t node_id, uint64_t object_serial, const Ext
 		const struct spa_fraction framerate_min = SPA_FRACTION(0, 1);
 		const struct spa_fraction framerate_max = SPA_FRACTION(INT32_MAX, 1);
 
-		const struct spa_pod *params[1];
-		params[0] = static_cast<const struct spa_pod *>(spa_pod_builder_add_object(
-			&builder, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat, SPA_FORMAT_mediaType,
-			SPA_POD_Id(SPA_MEDIA_TYPE_video), SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
-			SPA_FORMAT_VIDEO_format,
-			SPA_POD_CHOICE_ENUM_Id(4, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA,
-					       SPA_VIDEO_FORMAT_RGBA),
-			SPA_FORMAT_VIDEO_framerate, "?rF", 3, &framerate_default, &framerate_min, &framerate_max));
+		const struct spa_pod *params[3];
+		uint32_t n_params = 0;
+		for (uint32_t i = 0; i < 3; ++i) {
+			struct spa_pod_frame format_frame;
+			spa_pod_builder_push_object(&builder, &format_frame, SPA_TYPE_OBJECT_Format,
+						    SPA_PARAM_EnumFormat);
+			spa_pod_builder_add(&builder, SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
+					    SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw), 0);
+			spa_pod_builder_add(&builder, SPA_FORMAT_VIDEO_format, SPA_POD_Id(spa_formats[i]), 0);
+
+			const std::vector<uint64_t> *modifiers = modifier_lists[i];
+			if (modifiers && !modifiers->empty()) {
+				// Modifier enumeration built manually: choice
+				// header first, preferred value, then every
+				// accepted layout (DRM_FORMAT_MOD_INVALID
+				// stands for "implicit layout acceptable").
+				spa_pod_builder_prop(&builder, SPA_FORMAT_VIDEO_modifier,
+						     SPA_POD_PROP_FLAG_MANDATORY | SPA_POD_PROP_FLAG_DONT_FIXATE);
+				struct spa_pod_frame modifier_frame;
+				spa_pod_builder_push_choice(&builder, &modifier_frame, SPA_CHOICE_Enum, 0);
+				// Choice convention: first child is the
+				// preferred/default value.
+				spa_pod_builder_long(&builder, static_cast<int64_t>((*modifiers)[0]));
+				for (uint64_t modifier : *modifiers)
+					spa_pod_builder_long(&builder, static_cast<int64_t>(modifier));
+				spa_pod_builder_pop(&builder, &modifier_frame);
+			}
+
+			spa_pod_builder_add(&builder, SPA_FORMAT_VIDEO_framerate, "?rF", 3, &framerate_default,
+					    &framerate_min, &framerate_max, 0);
+			params[n_params++] =
+				static_cast<const struct spa_pod *>(spa_pod_builder_pop(&builder, &format_frame));
+		}
 
 		constexpr enum pw_stream_flags flags =
 			static_cast<enum pw_stream_flags>(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS);
 
 		const uint32_t target = object_serial != 0 ? PW_ID_ANY : node_id;
-		if (pw_stream_connect(impl_->stream, PW_DIRECTION_INPUT, target, flags, params, 1) != 0) {
+		if (pw_stream_connect(impl_->stream, PW_DIRECTION_INPUT, target, flags, params, n_params) != 0) {
 			reason = "pw_stream_connect failed";
 			ok = false;
 		}

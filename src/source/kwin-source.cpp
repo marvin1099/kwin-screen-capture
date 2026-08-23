@@ -20,6 +20,7 @@
 #include "kwin-source.hpp"
 
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -43,6 +44,10 @@ using obskwin::CursorMode;
 using obskwin::OutputInfo;
 using obskwin::VideoFrameView;
 using obskwin::VideoPixelFormat;
+using obskwin::kDrmFormatAbgr8888;
+using obskwin::kDrmFormatArgb8888;
+using obskwin::kDrmFormatXrgb8888;
+using obskwin::kDrmModifierInvalid;
 
 /// Delay before an automatic restart attempt after a failure.
 constexpr auto kRetryDelay = 2s;
@@ -60,17 +65,82 @@ uint64_t nanoseconds(std::chrono::nanoseconds value)
 	return static_cast<uint64_t>(value.count());
 }
 
-enum video_format obs_format(VideoPixelFormat format)
+/**
+ * Probe the render context for DMA-BUF import abilities.
+ *
+ * Must run with the graphics context held. Fills the per-layout modifier
+ * lists; a format absent from the device's import list stays empty, which
+ * restricts it to shared memory during negotiation.
+ */
+void query_dmabuf_capabilities(CaptureSettings &settings)
 {
-	switch (format) {
-	case VideoPixelFormat::BGRX:
-		return VIDEO_FORMAT_BGRX;
-	case VideoPixelFormat::BGRA:
-		return VIDEO_FORMAT_BGRA;
-	case VideoPixelFormat::RGBA:
-		return VIDEO_FORMAT_RGBA;
+	settings.allow_dmabuf = false;
+	settings.bgrx_modifiers.clear();
+	settings.bgra_modifiers.clear();
+	settings.rgba_modifiers.clear();
+
+	enum gs_dmabuf_flags flags = GS_DMABUF_FLAG_NONE;
+	uint32_t *drm_formats = nullptr;
+	size_t n_formats = 0;
+	if (!gs_query_dmabuf_capabilities(&flags, &drm_formats, &n_formats)) {
+		obskwin::log_info("[source] dmabuf import unsupported by the render device");
+		return;
 	}
-	return VIDEO_FORMAT_NONE;
+
+	const auto available = [&](uint32_t fourcc) {
+		for (size_t i = 0; i < n_formats; ++i) {
+			if (drm_formats[i] == fourcc)
+				return true;
+		}
+		return false;
+	};
+
+	const auto collect = [&](uint32_t fourcc, std::vector<uint64_t> &into) {
+		if (!available(fourcc))
+			return;
+		uint64_t *modifiers = nullptr;
+		size_t n_modifiers = 0;
+		if (gs_query_dmabuf_modifiers_for_format(fourcc, &modifiers, &n_modifiers))
+			into.assign(modifiers, modifiers + n_modifiers);
+		bfree(modifiers);
+		if ((flags & GS_DMABUF_FLAG_IMPLICIT_MODIFIERS_SUPPORTED) != 0)
+			into.push_back(kDrmModifierInvalid);
+	};
+
+	// Diagnostic transport override: OBSKWIN_TRANSPORT=shm disables
+	// DMA-BUF entirely; "linear" restricts negotiation to the linear
+	// layout. Unset or "auto" uses whatever the device reports.
+	const char *transport = getenv("OBSKWIN_TRANSPORT");
+	if (transport && strcmp(transport, "shm") == 0) {
+		obskwin::log_info("[source] transport override: shared memory only");
+		bfree(drm_formats);
+		return;
+	}
+	if (transport && strcmp(transport, "linear") == 0) {
+		const auto linear_only = [](std::vector<uint64_t> &mods) {
+			std::vector<uint64_t> keep;
+			for (uint64_t m : mods) {
+				if (m == 0 || m == kDrmModifierInvalid)
+					keep.push_back(m);
+			}
+			mods.swap(keep);
+		};
+		linear_only(settings.bgrx_modifiers);
+		linear_only(settings.bgra_modifiers);
+		linear_only(settings.rgba_modifiers);
+		obskwin::log_info("[source] transport override: linear dmabuf layouts only");
+	}
+
+	collect(kDrmFormatXrgb8888, settings.bgrx_modifiers);
+	collect(kDrmFormatArgb8888, settings.bgra_modifiers);
+	collect(kDrmFormatAbgr8888, settings.rgba_modifiers);
+	bfree(drm_formats);
+
+	settings.allow_dmabuf = !settings.bgrx_modifiers.empty() || !settings.bgra_modifiers.empty() ||
+				!settings.rgba_modifiers.empty();
+	obskwin::log_info("[source] dmabuf capabilities: %s (%zu/%zu/%zu modifiers for BGRX/BGRA/RGBA)",
+			  settings.allow_dmabuf ? "usable" : "no matching formats", settings.bgrx_modifiers.size(),
+			  settings.bgra_modifiers.size(), settings.rgba_modifiers.size());
 }
 
 /**
@@ -78,8 +148,11 @@ enum video_format obs_format(VideoPixelFormat format)
  *
  * Lock discipline:
  *  - lock guards bookkeeping fields only.
+ *  - render_lock guards the texture pointer and output size; all OpenGL
+ *    operations run under the graphics context so they serialize with
+ *    video_render regardless of the mutex.
  *  - The live session's frame callback runs on an engine thread and touches
- *    the output frame without the lock; exactly one session can be alive at a
+ *    graphics plus the render state; exactly one session can be alive at a
  *    time and lifecycle changes always happen on OBS threads after joining
  *    workers, so its use stays serialized.
  */
@@ -100,53 +173,136 @@ struct KwinSource {
 	std::string last_error;
 	uint64_t retry_at_ns = 0;
 
-	struct obs_source_frame frame = {};
+	/// DMA-BUF support was queried from the render context once.
+	bool caps_queried = false;
 
-	// Temporary throughput diagnostics.
-	uint64_t probe_frames = 0;
-	uint64_t probe_changed = 0;
-	uint32_t probe_hash = 0;
-	bool probe_seeded = false;
+	// Render state, guarded by render_lock.
+	std::mutex render_lock;
+	gs_texture_t *texture = nullptr; ///< Currently displayed content.
+	bool texture_is_dmabuf = false;
+	VideoPixelFormat texture_format = VideoPixelFormat::BGRX;
+	uint32_t out_width = 0; ///< Size of @p texture.
+	uint32_t out_height = 0;
+	bool logged_dmabuf_success = false;
+	bool logged_shm_upload = false;
+	bool logged_first_render = false;
+	uint32_t dmabuf_failures = 0;
 };
+
+/**
+ * Drop back to shared memory transport after repeated import failures.
+ *
+ * Runs on an engine thread, so like fatal errors this only records intent:
+ * the owning thread performs the teardown and restart at the next tick,
+ * and spawn_attempt() will copy the now dmabuf-less settings.
+ */
+void request_dmabuf_fallback(KwinSource *self)
+{
+	std::scoped_lock lock(self->lock);
+	if (!self->active)
+		return;
+	self->settings.allow_dmabuf = false;
+	self->last_error = "DMA-BUF import failed repeatedly; falling back to shared memory";
+	self->retry_at_ns = now_ns();
+	self->session_dead = true;
+}
+
+enum gs_color_format gs_format(VideoPixelFormat format)
+{
+	switch (format) {
+	case VideoPixelFormat::BGRX:
+		return GS_BGRX;
+	case VideoPixelFormat::BGRA:
+		return GS_BGRA;
+	case VideoPixelFormat::RGBA:
+		return GS_RGBA;
+	}
+	return GS_UNKNOWN;
+}
+
+/**
+ * Upload or import one delivered frame into the displayed texture.
+ *
+ * Called on the engine's frame thread with the OBS graphics context held:
+ * every GL access below therefore serializes against video_render, which
+ * lets us swap and destroy textures without ever racing a draw call.
+ */
+void present_frame(KwinSource *self, const VideoFrameView &view)
+{
+	const enum gs_color_format color = gs_format(view.format);
+	if (color == GS_UNKNOWN || view.width == 0 || view.height == 0)
+		return;
+
+	if (view.dmabuf_planes > 0) {
+		// GPU buffer path: import as a texture. The fds stay open
+		// until the next process cycle - far beyond this synchronous
+		// import.
+		const bool use_modifiers = view.drm_modifier != kDrmModifierInvalid;
+		uint64_t modifiers[4];
+		for (uint32_t p = 0; p < view.dmabuf_planes; ++p)
+			modifiers[p] = view.drm_modifier;
+
+		gs_texture_t *imported = gs_texture_create_from_dmabuf(view.width, view.height, view.drm_format, color,
+								       view.dmabuf_planes, view.dmabuf_fds,
+								       view.dmabuf_strides, view.dmabuf_offsets,
+								       use_modifiers ? modifiers : nullptr);
+		if (!imported) {
+			const uint32_t failures = ++self->dmabuf_failures;
+			if (failures == 1)
+				obskwin::log_warning("[source] dmabuf import failed (modifier 0x%llx)",
+						     (unsigned long long)view.drm_modifier);
+			else if (failures == 5)
+				request_dmabuf_fallback(self);
+			return;
+		}
+		self->dmabuf_failures = 0;
+		if (!self->logged_dmabuf_success) {
+			self->logged_dmabuf_success = true;
+			obskwin::log_info("[source] dmabuf texture imported (modifier 0x%llx, %u plane/s)",
+					  (unsigned long long)view.drm_modifier, view.dmabuf_planes);
+		}
+
+		std::scoped_lock render(self->render_lock);
+		gs_texture_destroy(self->texture);
+		self->texture = imported;
+		self->texture_is_dmabuf = true;
+		self->out_width = view.width;
+		self->out_height = view.height;
+		return;
+	}
+
+	// Shared memory path: upload the pixels into a reusable texture.
+	std::scoped_lock render(self->render_lock);
+	const bool stale = !self->texture || self->texture_is_dmabuf || self->texture_format != view.format ||
+			   self->out_width != view.width || self->out_height != view.height;
+	if (stale) {
+		gs_texture_destroy(self->texture);
+		// GS_DYNAMIC is mandatory for later gs_texture_set_image
+		// updates; without it libobs refuses to map the texture and
+		// it stays zero-filled (fully transparent).
+		self->texture = gs_texture_create(view.width, view.height, color, 1, nullptr, GS_DYNAMIC);
+		self->texture_is_dmabuf = false;
+		self->texture_format = view.format;
+		self->out_width = self->texture ? view.width : 0;
+		self->out_height = self->texture ? view.height : 0;
+		if (!self->texture)
+			return;
+	}
+	if (!self->logged_shm_upload) {
+		self->logged_shm_upload = true;
+		obskwin::log_info("[source] shm frame uploaded (%ux%u stride %u)", view.width, view.height,
+				  view.stride);
+	}
+	gs_texture_set_image(self->texture, static_cast<const uint8_t *>(view.data), view.stride, false);
+}
 
 void deliver_frame(KwinSource *self, const VideoFrameView &view)
 {
-	// No intermediate copy: the view points at the held PipeWire mapping,
-	// which stays valid until the next process cycle, and libobs copies
-	// the frame synchronously inside obs_source_output_video().
-	struct obs_source_frame &frame = self->frame;
-	frame.data[0] = static_cast<uint8_t *>(view.data);
-	frame.linesize[0] = static_cast<int32_t>(view.stride);
-	frame.width = view.width;
-	frame.height = view.height;
-	frame.format = obs_format(view.format);
-	// Stamp with OBS's own monotonic clock: PipeWire buffer timestamps live
-	// in the compositor graph domain and read as ancient samples to
-	// libobs, which then silently drops every async frame (black source).
-	frame.timestamp = now_ns();
-	frame.full_range = true;
-
-	uint32_t hash = 2166136261u;
-	const size_t span = size_t{view.stride} * view.height;
-	const uint8_t *pixels = static_cast<const uint8_t *>(view.data);
-	for (size_t i = 0; i < span; i += 517) {
-		hash ^= pixels[i];
-		hash ^= pixels[i] >> 3;
-		hash *= 16777619u;
-	}
-	if (!self->probe_seeded || hash != self->probe_hash) {
-		self->probe_changed++;
-		self->probe_hash = hash;
-		self->probe_seeded = true;
-	}
-	if (++self->probe_frames % 300 == 0) {
-		obskwin::log_info("[probe] %llu/%llu delivered frames carried new pixels",
-				  (unsigned long long)self->probe_changed, (unsigned long long)self->probe_frames);
-		self->probe_changed = 0;
-		self->probe_frames = 0;
-	}
-
-	obs_source_output_video(self->source, &frame);
+	// All GL work happens with the graphics context held so texture swaps
+	// can never interleave with a video_render() draw call.
+	obs_enter_graphics();
+	present_frame(self, view);
+	obs_leave_graphics();
 }
 
 /**
@@ -223,12 +379,18 @@ const char *get_name(void *)
 	return obs_module_text("Name");
 }
 
+/** Release all render-side textures. Requires the graphics context held. */
+void release_render_state(KwinSource *self)
+{
+	std::scoped_lock render(self->render_lock);
+	gs_texture_destroy(self->texture);
+	self->texture = nullptr;
+	self->out_width = 0;
+	self->out_height = 0;
+}
+
 void *create(obs_data_t *, obs_source_t *source)
 {
-	// Screen capture must land on screen immediately; libobs' async
-	// buffering exists for media playback pacing and adds up to seconds
-	// of latency here.
-	obs_source_set_async_unbuffered(source, true);
 	return new KwinSource(source);
 }
 
@@ -245,12 +407,38 @@ void destroy(void *data)
 		self->worker.join();
 
 	self->session.reset();
+
+	obs_enter_graphics();
+	release_render_state(self);
+	obs_leave_graphics();
 	delete self;
+}
+
+/**
+ * One-time DMA-BUF capability probe. Runs on OBS threads with the source
+ * freshly activated; the graphics context provides the EGL display.
+ */
+void ensure_capabilities(KwinSource *self)
+{
+	bool needed;
+	{
+		std::scoped_lock lock(self->lock);
+		needed = !self->caps_queried;
+		self->caps_queried = true;
+	}
+	if (!needed)
+		return;
+
+	obs_enter_graphics();
+	std::scoped_lock lock(self->lock);
+	query_dmabuf_capabilities(self->settings);
+	obs_leave_graphics();
 }
 
 void activate(void *data)
 {
 	auto *self = static_cast<KwinSource *>(data);
+	ensure_capabilities(self);
 	{
 		std::scoped_lock lock(self->lock);
 		self->active = true;
@@ -262,6 +450,10 @@ void deactivate(void *data)
 {
 	auto *self = static_cast<KwinSource *>(data);
 	spawn_attempt(self); // With active=false this only joins and cleans up.
+
+	obs_enter_graphics();
+	release_render_state(self);
+	obs_leave_graphics();
 
 	std::scoped_lock lock(self->lock);
 	self->last_error.clear();
@@ -356,6 +548,56 @@ void get_defaults(obs_data_t *settings)
 	obs_data_set_default_bool(settings, "capture_cursor", true);
 }
 
+void video_render(void *data, gs_effect_t *effect)
+{
+	auto *self = static_cast<KwinSource *>(data);
+
+	gs_texture_t *texture;
+	{
+		std::scoped_lock render(self->render_lock);
+		texture = self->texture;
+	}
+	if (!texture)
+		return;
+
+	if (!self->logged_first_render) {
+		self->logged_first_render = true;
+		obskwin::log_info("[source] first video_render: texture=%p %ux%u", (void *)texture, self->out_width,
+				  self->out_height);
+	}
+
+	// CUSTOM_DRAW sources are called with a null effect by libobs and are
+	// expected to fetch their own.
+	gs_effect_t *default_effect = obs_get_base_effect(OBS_EFFECT_DEFAULT);
+	gs_eparam_t *image = gs_effect_get_param_by_name(default_effect, "image");
+	gs_effect_set_texture(image, texture);
+
+	// Screen content is opaque by definition, but the X/alpha byte of the
+	// compositor's buffers reads as 0 - default SRCALPHA blending would
+	// render every frame invisible. Draw with a source-only blend.
+	gs_blend_state_push();
+	gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
+
+	while (gs_effect_loop(default_effect, "Draw"))
+		gs_draw_sprite(texture, 0, 0, 0);
+
+	gs_blend_state_pop();
+}
+
+uint32_t get_width(void *data)
+{
+	auto *self = static_cast<KwinSource *>(data);
+	std::scoped_lock render(self->render_lock);
+	return self->out_width;
+}
+
+uint32_t get_height(void *data)
+{
+	auto *self = static_cast<KwinSource *>(data);
+	std::scoped_lock render(self->render_lock);
+	return self->out_height;
+}
+
 } // namespace
 
 void kwin_capture_register_source(void)
@@ -364,7 +606,10 @@ void kwin_capture_register_source(void)
 
 	info.id = kSourceId;
 	info.type = OBS_SOURCE_TYPE_INPUT;
-	info.output_flags = OBS_SOURCE_ASYNC_VIDEO;
+	// CUSTOM_DRAW without ASYNC_VIDEO selects synchronous rendering; the
+	// explicit VIDEO flag is what makes libobs route the source through
+	// the video mix at all.
+	info.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_CUSTOM_DRAW;
 	info.get_name = get_name;
 	info.create = create;
 	info.destroy = destroy;
@@ -372,6 +617,9 @@ void kwin_capture_register_source(void)
 	info.deactivate = deactivate;
 	info.update = update;
 	info.video_tick = video_tick;
+	info.video_render = video_render;
+	info.get_width = get_width;
+	info.get_height = get_height;
 	info.get_properties = get_properties;
 	info.get_defaults = get_defaults;
 	info.icon_type = OBS_ICON_TYPE_CAMERA;

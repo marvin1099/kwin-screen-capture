@@ -56,11 +56,34 @@ enum class VideoPixelFormat {
 	RGBA, ///< VIDEO_FORMAT_RGBA - 4 bytes/px, byte order R,G,B,A.
 };
 
+/// DRM fourcc code ('XRGB8888' etc.) identifying a single-plane layout.
+constexpr uint32_t drm_fourcc(char a, char b, char c, char d)
+{
+	return static_cast<uint32_t>(static_cast<uint8_t>(a)) | static_cast<uint32_t>(static_cast<uint8_t>(b)) << 8 |
+	       static_cast<uint32_t>(static_cast<uint8_t>(c)) << 16 |
+	       static_cast<uint32_t>(static_cast<uint8_t>(d)) << 24;
+}
+
+// Byte-order equivalents of our pixel formats (little-endian words):
+//   XRGB8888 -> bytes B G R x, ARGB8888 -> B G R A, ABGR8888 -> R G B A.
+constexpr uint32_t kDrmFormatXrgb8888 = drm_fourcc('X', 'R', '2', '4');
+constexpr uint32_t kDrmFormatArgb8888 = drm_fourcc('A', 'R', '2', '4');
+constexpr uint32_t kDrmFormatAbgr8888 = drm_fourcc('A', 'B', '2', '4');
+
+/// Sentinel modifier meaning "no explicit modifier" (implicit layout).
+constexpr uint64_t kDrmModifierInvalid = (1ULL << 56) - 1;
+
 /**
  * @brief Non-owning view of one captured frame delivered by the engine.
  *
  * The underlying memory stays valid only for the duration of the callback
  * that receives this view; consumers must copy if they retain data.
+ *
+ * Two transports exist:
+ *  - Shared memory: @p data points at mapped pixels (@p stride valid,
+ *    dmabuf_planes == 0).
+ *  - DMA-BUF: @p data is null and @p dmabuf_planes carries one fd per
+ *    plane; fds stay open only during the callback as well.
  */
 struct VideoFrameView {
 	void *data = nullptr;
@@ -69,6 +92,13 @@ struct VideoFrameView {
 	uint32_t height = 0;
 	VideoPixelFormat format = VideoPixelFormat::BGRX;
 	uint64_t timestamp_ns = 0; ///< Monotonic-clock presentation timestamp.
+
+	uint32_t dmabuf_planes = 0;
+	int32_t dmabuf_fds[4] = {-1, -1, -1, -1};
+	uint32_t dmabuf_strides[4] = {};
+	uint32_t dmabuf_offsets[4] = {};
+	uint32_t drm_format = 0;   ///< DRM fourcc of the buffer layout.
+	uint64_t drm_modifier = 0; ///< Negotiated layout modifier.
 };
 
 } // namespace obskwin

@@ -125,8 +125,8 @@ bool CaptureSession::start(const CaptureSettings &settings, FrameCallback on_fra
 	};
 
 	if (!consumer_.start(
-		    request->node_id, request->object_serial, wayland_events, std::move(on_frame),
-		    [this](const std::string &message) { forward_error(message); }, error_out)) {
+		    request->node_id, request->object_serial, settings_.format_capabilities(), wayland_events,
+		    std::move(on_frame), [this](const std::string &message) { forward_error(message); }, error_out)) {
 		stop();
 		return false;
 	}

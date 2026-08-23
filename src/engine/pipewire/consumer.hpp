@@ -22,6 +22,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "../types.hpp"
 
@@ -44,12 +45,28 @@ struct ExternalEventSource {
 };
 
 /**
+ * @brief DMA-BUF import abilities of the host graphics stack.
+ *
+ * Populated by the source layer on the graphics thread via
+ * gs_query_dmabuf_capabilities()/gs_query_dmabuf_modifiers_for_format().
+ * An empty modifier list for a format restricts that format to shared
+ * memory; when allow_dmabuf is false all lists are ignored entirely.
+ */
+struct StreamFormatCapabilities {
+	bool allow_dmabuf = false;
+	std::vector<uint64_t> bgrx_modifiers; ///< DRM_FORMAT_XRGB8888 layouts.
+	std::vector<uint64_t> bgra_modifiers; ///< DRM_FORMAT_ARGB8888 layouts.
+	std::vector<uint64_t> rgba_modifiers; ///< DRM_FORMAT_ABGR8888 layouts.
+};
+
+/**
  * @brief Consumes video frames from a PipeWire node created by KWin.
  *
- * Negotiates an SHM (memfd) software buffer path - DMA-BUF zero copy is a
- * future optimization. Frames are delivered synchronously through a
- * callback running on the consumer's internal loop thread; the receiving
- * side may safely block briefly (e.g. to memcpy) inside the callback.
+ * Negotiates the best transport the compositor offers - DMA-BUF GPU
+ * buffers when the modifier lists allow it, memfd shared memory otherwise.
+ * Frames are delivered synchronously through a callback running on the
+ * consumer's internal loop thread; the receiving side may safely block
+ * briefly (e.g. to upload pixels to the GPU) inside the callback.
  */
 class PipeWireConsumer {
 public:
@@ -68,6 +85,7 @@ public:
 	 * @param node_id       PipeWire node id handed out by KWin.
 	 * @param object_serial Stable serial from protocol v6+; 0 when unknown,
 	 *                      in which case @p node_id targets the connection.
+	 * @param caps          Graphics-side DMA-BUF import capabilities.
 	 * @param external      Optional external event source to integrate.
 	 * @param on_frame      Frame sink, invoked on the loop thread.
 	 * @param on_error      Fatal error sink, invoked at most once.
@@ -75,8 +93,9 @@ public:
 	 * @return true once the stream is connecting; runtime failures are
 	 *         reported asynchronously through @p on_error afterwards.
 	 */
-	bool start(uint32_t node_id, uint64_t object_serial, const ExternalEventSource &external,
-		   FrameCallback on_frame, ErrorCallback on_error, std::string *error_out);
+	bool start(uint32_t node_id, uint64_t object_serial, const StreamFormatCapabilities &caps,
+		   const ExternalEventSource &external, FrameCallback on_frame, ErrorCallback on_error,
+		   std::string *error_out);
 
 	/**
 	 * @brief Stop streaming and release all PipeWire resources.

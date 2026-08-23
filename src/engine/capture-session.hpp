@@ -38,6 +38,24 @@ namespace obskwin {
 struct CaptureSettings {
 	std::string output_name; ///< Exact output name; empty selects the first.
 	CursorMode cursor = CursorMode::Embedded;
+
+	/// Graphics-side DMA-BUF import abilities; queried once per process
+	/// from the OBS render context. allow_dmabuf doubles as the runtime
+	/// kill switch when imports keep failing.
+	bool allow_dmabuf = false;
+	std::vector<uint64_t> bgrx_modifiers;
+	std::vector<uint64_t> bgra_modifiers;
+	std::vector<uint64_t> rgba_modifiers;
+
+	StreamFormatCapabilities format_capabilities() const
+	{
+		StreamFormatCapabilities caps;
+		caps.allow_dmabuf = allow_dmabuf;
+		caps.bgrx_modifiers = bgrx_modifiers;
+		caps.bgra_modifiers = bgra_modifiers;
+		caps.rgba_modifiers = rgba_modifiers;
+		return caps;
+	}
 };
 
 /**
