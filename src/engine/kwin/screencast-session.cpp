@@ -42,6 +42,10 @@ namespace {
 /// Give up on a stream request after this long without an answer.
 constexpr auto kStreamRequestTimeout = std::chrono::seconds(5);
 
+/// Bound for wl_display sync roundtrips; wl_display_roundtrip itself has no
+/// timeout and a wedged sync would block the calling thread forever.
+constexpr auto kSyncTimeout = std::chrono::seconds(3);
+
 /// Highest protocol revision this plugin understands.
 constexpr uint32_t kScreencastMaxVersion = 6;
 
@@ -52,6 +56,48 @@ uint32_t protocol_from_cursor_mode(CursorMode mode)
 {
 	return mode == CursorMode::Embedded ? (uint32_t)ZKDE_SCREENCAST_UNSTABLE_V1_POINTER_EMBEDDED
 					    : (uint32_t)ZKDE_SCREENCAST_UNSTABLE_V1_POINTER_HIDDEN;
+}
+
+void sync_done(void *data, wl_callback *, uint32_t)
+{
+	*static_cast<bool *>(data) = true;
+}
+
+constexpr wl_callback_listener kSyncListener = {
+	.done = sync_done,
+};
+
+/// Bounded replacement for wl_display_roundtrip(): returns false when the
+/// compositor fails to answer the sync within kSyncTimeout.
+bool bounded_sync(struct wl_display *display)
+{
+	auto *callback = wl_display_sync(display);
+	if (!callback)
+		return false;
+
+	bool done = false;
+	wl_callback_add_listener(callback, &kSyncListener, &done);
+
+	const auto deadline = std::chrono::steady_clock::now() + kSyncTimeout;
+	while (!done && std::chrono::steady_clock::now() < deadline) {
+		wl_display_flush(display);
+
+		struct pollfd pfd = {};
+		pfd.fd = wl_display_get_fd(display);
+		pfd.events = POLLIN;
+
+		const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+			deadline - std::chrono::steady_clock::now());
+		if (remaining.count() <= 0)
+			break;
+		if (poll(&pfd, 1, (int)remaining.count()) > 0 && (pfd.revents & POLLIN)) {
+			if (wl_display_dispatch(display) < 0)
+				break;
+		}
+	}
+
+	wl_callback_destroy(callback);
+	return done;
 }
 
 } // namespace
@@ -287,14 +333,20 @@ bool KwinScreencast::connect_to_compositor(bool setup_permissions)
 
 	// First roundtrip: advertise globals and bind them. The listener needs a
 	// reference to itself for wl_outputs, so attach per-output listeners now.
-	wl_display_roundtrip(impl_->display);
+	if (!bounded_sync(impl_->display)) {
+		log_error("[kwin-screencast] compositor did not answer the initial registry sync");
+		return false;
+	}
 	for (auto &[output, info] : impl_->outputs)
 		wl_output_add_listener(output, &output_listener, impl_.get());
 	if (impl_->output_order)
 		kde_output_order_v1_add_listener(impl_->output_order, &order_listener, impl_.get());
 
 	// Second roundtrip: collect geometry/mode/name/order events.
-	wl_display_roundtrip(impl_->display);
+	if (!bounded_sync(impl_->display)) {
+		log_error("[kwin-screencast] compositor did not answer the output info sync");
+		return false;
+	}
 
 	return true;
 }
@@ -366,9 +418,12 @@ std::optional<KwinScreencast::StreamRequest> KwinScreencast::start_stream(const 
 	impl_->stream = zkde_screencast_unstable_v1_stream_output(impl_->screencast_manager, chosen,
 								  protocol_from_cursor_mode(cursor));
 	zkde_screencast_stream_unstable_v1_add_listener(impl_->stream, &stream_listener, impl_.get());
+	log_info("[kwin-screencast] stream_output sent for '%s', waiting for created/failed/closed",
+		 chosen_info->name.c_str());
 
 	// Wait synchronously for created/failed/closed.
 	const auto deadline = std::chrono::steady_clock::now() + kStreamRequestTimeout;
+	int wakeups = 0;
 	while (!impl_->saw_ready && !impl_->saw_failed && !impl_->saw_closed &&
 	       std::chrono::steady_clock::now() < deadline) {
 		wl_display_flush(impl_->display);
@@ -381,13 +436,19 @@ std::optional<KwinScreencast::StreamRequest> KwinScreencast::start_stream(const 
 			deadline - std::chrono::steady_clock::now());
 		if (remaining.count() <= 0)
 			break;
-		if (poll(&pfd, 1, (int)remaining.count()) > 0 && (pfd.revents & POLLIN)) {
+		const int polled = poll(&pfd, 1, (int)remaining.count());
+		if (++wakeups <= 5 || polled < 0 || (polled > 0 && !(pfd.revents & POLLIN)))
+			log_info("[kwin-screencast] wait wakeup #%d poll=%d revents=0x%x", wakeups, polled,
+				 polled > 0 ? pfd.revents : 0);
+		if (polled > 0 && (pfd.revents & POLLIN)) {
 			if (wl_display_dispatch(impl_->display) < 0) {
 				log_error("[kwin-screencast] dispatch failed while waiting for stream");
 				return std::nullopt;
 			}
 		}
 	}
+	log_info("[kwin-screencast] wait finished after %d wakeups: ready=%d failed=%d closed=%d", wakeups,
+		 impl_->saw_ready, impl_->saw_failed, impl_->saw_closed);
 
 	if (!impl_->saw_ready) {
 		log_error("[kwin-screencast] stream request timed out or was rejected for '%s'",
