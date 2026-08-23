@@ -79,6 +79,19 @@ uint64_t now_monotonic_ns()
 	return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+/**
+ * libpipewire requires process-wide initialization before any other call.
+ *
+ * Deliberately never paired with pw_deinit(): initialization is refcounted
+ * and the hosting application (OBS itself uses PipeWire for its portal
+ * capture) may hold independent references.
+ */
+void ensure_pipewire_initialized()
+{
+	static std::once_flag once;
+	std::call_once(once, []() { pw_init(nullptr, nullptr); });
+}
+
 } // namespace
 
 /**
@@ -328,6 +341,8 @@ PipeWireConsumer::~PipeWireConsumer()
 bool PipeWireConsumer::start(uint32_t node_id, uint64_t object_serial, const ExternalEventSource &external,
 			     FrameCallback on_frame, ErrorCallback on_error, std::string *error_out)
 {
+	ensure_pipewire_initialized();
+
 	const auto fail = [this, &error_out](std::string reason) {
 		if (error_out)
 			*error_out = reason;
