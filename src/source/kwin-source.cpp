@@ -217,6 +217,10 @@ void destroy(void *data)
 void activate(void *data)
 {
 	auto *self = static_cast<KwinSource *>(data);
+	{
+		std::scoped_lock lock(self->lock);
+		self->active = true;
+	}
 	spawn_attempt(self);
 }
 
