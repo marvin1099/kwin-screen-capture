@@ -271,9 +271,9 @@ void PipeWireConsumer::Impl::param_changed(void *data, uint32_t id, const struct
 	std::array<uint8_t, kPodBufferSize> pod_buffer;
 	struct spa_pod_builder builder = SPA_POD_BUILDER_INIT(pod_buffer.data(), pod_buffer.size());
 	const struct spa_pod *params[2];
-	params[0] = static_cast<const struct spa_pod *>(
-		spa_pod_builder_add_object(&builder, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
-					   SPA_PARAM_BUFFERS_dataType, SPA_POD_Int(buffer_types)));
+	params[0] = static_cast<const struct spa_pod *>(spa_pod_builder_add_object(
+		&builder, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers, SPA_PARAM_BUFFERS_dataType,
+		SPA_POD_Int(buffer_types), SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(3, 2, 4)));
 	params[1] = static_cast<const struct spa_pod *>(spa_pod_builder_add_object(
 		&builder, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta, SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Header),
 		SPA_PARAM_META_size, SPA_POD_Int(sizeof(struct spa_meta_header))));
