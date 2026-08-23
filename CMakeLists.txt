@@ -121,6 +121,8 @@ set(PLUGIN_SOURCES
     src/engine/pipewire/consumer.cpp
     # engine: capture orchestration
     src/engine/capture-session.cpp
+    # OBS source integration
+    src/source/kwin-source.cpp
     # wayland protocol marshalling (generated)
     ${PROTOCOL_SOURCES})
 
