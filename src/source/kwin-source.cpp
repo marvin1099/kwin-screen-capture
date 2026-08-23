@@ -270,8 +270,8 @@ void deactivate(void *data)
 void apply_settings(KwinSource *self, obs_data_t *settings)
 {
 	self->settings.output_name = obs_data_get_string(settings, "output");
-	self->settings.cursor = obs_data_get_int(settings, "cursor_mode") == 1 ? CursorMode::Hidden
-									       : CursorMode::Embedded;
+	self->settings.cursor = obs_data_get_bool(settings, "capture_cursor") ? CursorMode::Embedded
+									      : CursorMode::Hidden;
 }
 
 void update(void *data, obs_data_t *settings)
@@ -342,10 +342,8 @@ obs_properties_t *get_properties(void *)
 		props, "refresh", obs_module_text("Refresh.Button"),
 		[](obs_properties_t *, obs_property_t *, void *) { return true; }, nullptr);
 
-	obs_property_t *cursor = obs_properties_add_list(props, "cursor_mode", obs_module_text("Cursor.Mode"),
-							 OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
-	obs_property_list_add_int(cursor, obs_module_text("Cursor.Mode.Embedded"), 0);
-	obs_property_list_add_int(cursor, obs_module_text("Cursor.Mode.Hidden"), 1);
+	obs_property_t *cursor = obs_properties_add_bool(props, "capture_cursor", obs_module_text("Capture.Cursor"));
+	obs_property_set_long_description(cursor, obs_module_text("Cursor.Tooltip"));
 
 	obs_properties_add_text(props, "description", obs_module_text("Description"), OBS_TEXT_INFO);
 
@@ -355,7 +353,7 @@ obs_properties_t *get_properties(void *)
 void get_defaults(obs_data_t *settings)
 {
 	obs_data_set_default_string(settings, "output", "");
-	obs_data_set_default_int(settings, "cursor_mode", 0);
+	obs_data_set_default_bool(settings, "capture_cursor", true);
 }
 
 } // namespace
