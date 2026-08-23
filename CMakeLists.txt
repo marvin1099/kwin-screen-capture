@@ -119,6 +119,8 @@ set(PLUGIN_SOURCES
     src/engine/kwin/screencast-session.cpp
     # engine: PipeWire frame consumption
     src/engine/pipewire/consumer.cpp
+    # engine: capture orchestration
+    src/engine/capture-session.cpp
     # wayland protocol marshalling (generated)
     ${PROTOCOL_SOURCES})
 
