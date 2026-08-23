@@ -115,6 +115,8 @@ set(PLUGIN_SOURCES
     "${CMAKE_CURRENT_BINARY_DIR}/plugin-support.c"
     # engine: KWin Wayland interface permission management
     src/engine/kwin/permission.cpp
+    # engine: direct KWin screencast over Wayland
+    src/engine/kwin/screencast-session.cpp
     # wayland protocol marshalling (generated)
     ${PROTOCOL_SOURCES})
 
