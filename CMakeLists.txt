@@ -113,6 +113,8 @@ set(PLUGIN_SOURCES
     # module entry point and libobs boilerplate
     src/plugin-main.c
     "${CMAKE_CURRENT_BINARY_DIR}/plugin-support.c"
+    # engine: KWin Wayland interface permission management
+    src/engine/kwin/permission.cpp
     # wayland protocol marshalling (generated)
     ${PROTOCOL_SOURCES})
 
@@ -121,7 +123,8 @@ add_dependencies(${PROJECT_NAME} generate-wayland-protocols)
 
 target_include_directories(
   ${PROJECT_NAME}
-  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${PROTOCOL_GENERATED_DIR}"
+  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/src/engine"
+          "${PROTOCOL_GENERATED_DIR}"
   SYSTEM PRIVATE "${LIBOBS_MODULE_INCLUDE_DIR}")
 
 target_compile_definitions(${PROJECT_NAME} PRIVATE PLUGIN_FQDN="${PROJECT_FQDN}")
