@@ -79,9 +79,9 @@ enum video_format obs_format(VideoPixelFormat format)
  * Lock discipline:
  *  - lock guards bookkeeping fields only.
  *  - The live session's frame callback runs on an engine thread and touches
- *    the frame staging members without the lock; exactly one session can be
- *    alive at a time and lifecycle changes always happen on OBS threads
- *    after joining workers, so staging access stays serialized.
+ *    the output frame without the lock; exactly one session can be alive at a
+ *    time and lifecycle changes always happen on OBS threads after joining
+ *    workers, so its use stays serialized.
  */
 struct KwinSource {
 	explicit KwinSource(obs_source_t *src) : source(src) {}
@@ -100,8 +100,6 @@ struct KwinSource {
 	std::string last_error;
 	uint64_t retry_at_ns = 0;
 
-	// Frame staging (see lock discipline above).
-	std::vector<uint8_t> buffer;
 	struct obs_source_frame frame = {};
 
 	// Temporary throughput diagnostics.
@@ -113,22 +111,12 @@ struct KwinSource {
 
 void deliver_frame(KwinSource *self, const VideoFrameView &view)
 {
-	const size_t bytes_per_row = size_t{view.width} * 4;
-
-	if (self->buffer.size() < size_t{view.stride} * view.height)
-		self->buffer.resize(size_t{view.stride} * view.height);
-
-	if (view.stride == bytes_per_row) {
-		memcpy(self->buffer.data(), view.data, bytes_per_row * view.height);
-	} else {
-		// Pack tightly using the compositor-provided source stride.
-		for (uint32_t y = 0; y < view.height; y++)
-			memcpy(self->buffer.data() + y * bytes_per_row, view.data + y * view.stride, bytes_per_row);
-	}
-
+	// No intermediate copy: the view points at the held PipeWire mapping,
+	// which stays valid until the next process cycle, and libobs copies
+	// the frame synchronously inside obs_source_output_video().
 	struct obs_source_frame &frame = self->frame;
-	frame.data[0] = self->buffer.data();
-	frame.linesize[0] = static_cast<int32_t>(bytes_per_row);
+	frame.data[0] = static_cast<uint8_t *>(view.data);
+	frame.linesize[0] = static_cast<int32_t>(view.stride);
 	frame.width = view.width;
 	frame.height = view.height;
 	frame.format = obs_format(view.format);

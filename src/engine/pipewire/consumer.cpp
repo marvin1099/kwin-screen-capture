@@ -119,11 +119,20 @@ struct PipeWireConsumer::Impl {
 	uint32_t width = 0;
 	uint32_t height = 0;
 	VideoPixelFormat format = VideoPixelFormat::BGRX;
-	std::vector<uint8_t> staging;
+
+	// Newest dequeued buffer, held until the next process cycle so frames
+	// can be handed upstream without any staging copy. Returned to the
+	// stream before teardown.
+	struct pw_buffer *held_buffer = nullptr;
 
 	// Diagnostics.
 	uint64_t delivered_frames = 0;
 	uint64_t empty_polls = 0;
+	uint64_t last_delivered_ns = 0;
+	uint64_t window_min_gap_ns = UINT64_MAX;
+	uint64_t window_max_gap_ns = 0;
+	uint64_t window_sum_gap_ns = 0;
+	uint32_t window_gaps = 0;
 
 	// Delivery plumbing.
 	std::mutex delivery_mutex;
@@ -144,6 +153,16 @@ struct PipeWireConsumer::Impl {
 		std::scoped_lock lock(delivery_mutex);
 		on_frame = nullptr;
 		on_error = nullptr;
+	}
+
+	/// Return the held buffer to the stream. Must run with the loop lock
+	/// held and while the stream still exists.
+	void recycle_held_buffer()
+	{
+		if (!held_buffer || !stream)
+			return;
+		pw_stream_queue_buffer(stream, held_buffer);
+		held_buffer = nullptr;
 	}
 
 	void report_error(std::string message)
@@ -195,8 +214,6 @@ struct PipeWireConsumer::Impl {
 		core = nullptr;
 		context = nullptr;
 		loop = nullptr;
-		staging.clear();
-		staging.shrink_to_fit();
 	}
 
 	static void state_changed(void *data, enum pw_stream_state old, enum pw_stream_state state,
@@ -285,49 +302,68 @@ void PipeWireConsumer::Impl::process(void *data)
 	auto *self = static_cast<Impl *>(data);
 
 	// Drain the queue, keeping only the newest buffer: compositor updates
-	// can arrive faster than consumers process them.
+	// can arrive faster than consumers process them. The previous newest
+	// buffer is only recycled here, so the delivered frame's memory stays
+	// valid for exactly one cycle without any copy.
 	struct pw_buffer *latest = nullptr;
 	while (struct pw_buffer *candidate = pw_stream_dequeue_buffer(self->stream)) {
 		if (latest)
 			pw_stream_queue_buffer(self->stream, latest);
 		latest = candidate;
 	}
-	if (!latest) {
+
+	if (latest) {
+		if (self->held_buffer)
+			pw_stream_queue_buffer(self->stream, self->held_buffer);
+		self->held_buffer = latest;
+	}
+	if (!self->held_buffer) {
 		if (self->empty_polls++ == 0)
 			log_warning("[pipewire] process fired but no buffer was queued");
 		return;
 	}
 
-	const struct spa_data &plane = latest->buffer->datas[0];
+	const struct spa_data &plane = self->held_buffer->buffer->datas[0];
 	if (plane.data == nullptr || plane.chunk->stride <= 0 || plane.chunk->size == 0) {
-		pw_stream_queue_buffer(self->stream, latest);
+		pw_stream_queue_buffer(self->stream, self->held_buffer);
+		self->held_buffer = nullptr;
 		if (self->empty_polls++ == 0)
 			log_warning("[pipewire] buffer unusable: data=%p stride=%d size=%u type=%u", plane.data,
 				    plane.chunk->stride, plane.chunk->size, plane.type);
 		return;
 	}
 
-	if (self->staging.size() < plane.maxsize)
-		self->staging.resize(plane.maxsize);
-	memcpy(self->staging.data(), plane.data, plane.chunk->size);
-
 	VideoFrameView view;
-	view.data = self->staging.data();
+	view.data = plane.data;
 	view.stride = static_cast<uint32_t>(plane.chunk->stride);
 	view.width = self->width;
 	view.height = self->height;
 	view.format = self->format;
-	view.timestamp_ns = latest->time != 0 ? latest->time : now_monotonic_ns();
+	view.timestamp_ns = now_monotonic_ns();
 
 	if (self->delivered_frames++ == 0)
 		log_info("[pipewire] first frame: %ux%u stride=%u bytes=%u type=%u", view.width, view.height,
 			 view.stride, plane.chunk->size, plane.type);
-	else if (self->delivered_frames % 600 == 0)
-		log_info("[pipewire] delivered %llu frames", (unsigned long long)self->delivered_frames);
+
+	const uint64_t now = now_monotonic_ns();
+	if (self->last_delivered_ns) {
+		const uint64_t gap = now - self->last_delivered_ns;
+		self->window_sum_gap_ns += gap;
+		self->window_min_gap_ns = std::min(self->window_min_gap_ns, gap);
+		self->window_max_gap_ns = std::max(self->window_max_gap_ns, gap);
+		if (++self->window_gaps >= 600) {
+			log_info("[pipewire] cadence over %u gaps: avg %.1fms min %.1fms max %.1fms", self->window_gaps,
+				 self->window_sum_gap_ns / 1e6 / self->window_gaps, self->window_min_gap_ns / 1e6,
+				 self->window_max_gap_ns / 1e6);
+			self->window_min_gap_ns = UINT64_MAX;
+			self->window_max_gap_ns = 0;
+			self->window_sum_gap_ns = 0;
+			self->window_gaps = 0;
+		}
+	}
+	self->last_delivered_ns = now;
 
 	self->deliver_frame(view);
-
-	pw_stream_queue_buffer(self->stream, latest);
 }
 
 void PipeWireConsumer::Impl::external_fd_ready(void *data, int fd, uint32_t mask)
@@ -487,6 +523,11 @@ bool PipeWireConsumer::start(uint32_t node_id, uint64_t object_serial, const Ext
 void PipeWireConsumer::stop()
 {
 	impl_->clear_callbacks();
+	if (impl_->loop) {
+		pw_thread_loop_lock(impl_->loop);
+		impl_->recycle_held_buffer();
+		pw_thread_loop_unlock(impl_->loop);
+	}
 	impl_->teardown();
 }
 
