@@ -283,12 +283,19 @@ obs_properties_t *get_properties(void *)
 							  OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
 	obs_property_set_long_description(outputs, obs_module_text("Display.Tooltip"));
 
-	for (const OutputInfo &info : CaptureSession::enumerate_outputs()) {
+	const std::vector<OutputInfo> found = CaptureSession::enumerate_outputs();
+	for (const OutputInfo &info : found) {
 		std::string label = info.name;
 		if (!info.description.empty())
 			label += " (" + info.description + ")";
 		label += "  " + std::to_string(info.width) + "x" + std::to_string(info.height);
 		obs_property_list_add_string(outputs, label.c_str(), info.name.c_str());
+	}
+
+	if (found.empty()) {
+		obs_property_t *status = obs_properties_add_text(props, "status", "", OBS_TEXT_INFO);
+		obs_property_text_set_info_type(status, OBS_TEXT_INFO_WARNING);
+		obs_property_set_long_description(status, obs_module_text("Status.NoDisplays"));
 	}
 
 	// Returning true makes the frontend rebuild this dialog via

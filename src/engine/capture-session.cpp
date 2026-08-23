@@ -25,13 +25,31 @@ namespace obskwin {
 
 std::vector<OutputInfo> CaptureSession::enumerate_outputs()
 {
+	// Permission setup is part of probing on purpose: KWin hides its
+	// screencast extension from clients without a matching .desktop entry,
+	// so skipping it here would leave the properties UI permanently empty
+	// until a capture had been started at least once.
+	switch (KwinPermission::ensure()) {
+	case KwinPermission::Status::CreatedTempEntry:
+		log_info("[session] probe created a fresh KWin permission entry");
+		break;
+	case KwinPermission::Status::Failed:
+		log_warning("[session] probe: permission setup failed; listing anyway");
+		break;
+	case KwinPermission::Status::Granted:
+		break;
+	}
+
 	KwinScreencast probe;
 	if (!probe.connect_to_compositor(false)) {
-		log_warning("[session] output probe: no Wayland compositor reachable");
+		log_warning("[session] output probe: no Wayland compositor reachable "
+			    "(is OBS running inside the Wayland session?)");
 		return {};
 	}
 	if (!probe.kwin_detected()) {
-		log_info("[session] output probe: KWin screencast extension not advertised");
+		log_warning("[session] output probe: KWin did not offer zkde_screencast_unstable_v1; "
+			    "either this is not a Plasma Wayland session or the permission entry was "
+			    "just created and needs OBS to be restarted once");
 		return {};
 	}
 	return probe.list_outputs();
