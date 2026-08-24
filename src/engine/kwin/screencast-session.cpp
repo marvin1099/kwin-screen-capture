@@ -394,8 +394,23 @@ std::optional<KwinScreencast::StreamRequest> KwinScreencast::start_stream(const 
 		}
 	}
 	if (!chosen && !impl_->outputs.empty()) {
-		chosen = impl_->outputs.begin()->first;
-		chosen_info = &impl_->outputs.begin()->second;
+		// Default to the primary output in arrangement order; the
+		// map's pointer-key order would be arbitrary.
+		for (const auto &preferred : impl_->output_order_names) {
+			for (auto &[output, info] : impl_->outputs) {
+				if (info.name == preferred) {
+					chosen = output;
+					chosen_info = &info;
+					break;
+				}
+			}
+			if (chosen)
+				break;
+		}
+		if (!chosen) {
+			chosen = impl_->outputs.begin()->first;
+			chosen_info = &impl_->outputs.begin()->second;
+		}
 	}
 	if (!chosen || !chosen_info || chosen_info->width == 0 || chosen_info->height == 0) {
 		log_error("[kwin-screencast] no usable output found (requested '%s')", output_name.c_str());
@@ -423,7 +438,6 @@ std::optional<KwinScreencast::StreamRequest> KwinScreencast::start_stream(const 
 
 	// Wait synchronously for created/failed/closed.
 	const auto deadline = std::chrono::steady_clock::now() + kStreamRequestTimeout;
-	int wakeups = 0;
 	while (!impl_->saw_ready && !impl_->saw_failed && !impl_->saw_closed &&
 	       std::chrono::steady_clock::now() < deadline) {
 		wl_display_flush(impl_->display);
@@ -437,18 +451,15 @@ std::optional<KwinScreencast::StreamRequest> KwinScreencast::start_stream(const 
 		if (remaining.count() <= 0)
 			break;
 		const int polled = poll(&pfd, 1, (int)remaining.count());
-		if (++wakeups <= 5 || polled < 0 || (polled > 0 && !(pfd.revents & POLLIN)))
-			log_info("[kwin-screencast] wait wakeup #%d poll=%d revents=0x%x", wakeups, polled,
-				 polled > 0 ? pfd.revents : 0);
 		if (polled > 0 && (pfd.revents & POLLIN)) {
 			if (wl_display_dispatch(impl_->display) < 0) {
 				log_error("[kwin-screencast] dispatch failed while waiting for stream");
+				zkde_screencast_stream_unstable_v1_close(impl_->stream);
+				impl_->stream = nullptr;
 				return std::nullopt;
 			}
 		}
 	}
-	log_info("[kwin-screencast] wait finished after %d wakeups: ready=%d failed=%d closed=%d", wakeups,
-		 impl_->saw_ready, impl_->saw_failed, impl_->saw_closed);
 
 	if (!impl_->saw_ready) {
 		log_error("[kwin-screencast] stream request timed out or was rejected for '%s'",

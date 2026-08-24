@@ -43,7 +43,7 @@ namespace obskwin {
 
 namespace {
 
-/// Stack budget for SPA POD builders during negotiation; must absorb three
+/// Stack budget for SPA POD builders during negotiation; must absorb five
 /// format objects each carrying potentially long modifier enumerations.
 constexpr size_t kPodBufferSize = 8192;
 
@@ -161,11 +161,6 @@ struct PipeWireConsumer::Impl {
 	// Diagnostics.
 	uint64_t delivered_frames = 0;
 	uint64_t empty_polls = 0;
-	uint64_t last_delivered_ns = 0;
-	uint64_t window_min_gap_ns = UINT64_MAX;
-	uint64_t window_max_gap_ns = 0;
-	uint64_t window_sum_gap_ns = 0;
-	uint32_t window_gaps = 0;
 
 	// Delivery plumbing.
 	std::mutex delivery_mutex;
@@ -369,6 +364,13 @@ void PipeWireConsumer::Impl::process(void *data)
 	}
 
 	const struct spa_buffer &buffer = *self->held_buffer->buffer;
+	if (buffer.n_datas < 1) {
+		pw_stream_queue_buffer(self->stream, self->held_buffer);
+		self->held_buffer = nullptr;
+		if (self->empty_polls++ == 0)
+			log_warning("[pipewire] frame without data planes");
+		return;
+	}
 	const struct spa_data &plane = buffer.datas[0];
 
 	VideoFrameView view;
@@ -403,7 +405,8 @@ void PipeWireConsumer::Impl::process(void *data)
 		view.drm_modifier = self->drm_modifier;
 	} else {
 		if (plane.data == nullptr || plane.chunk->stride <= 0 || plane.chunk->size == 0 ||
-		    (plane.chunk->flags & SPA_CHUNK_FLAG_CORRUPTED) != 0) {
+		    (plane.chunk->flags & SPA_CHUNK_FLAG_CORRUPTED) != 0 ||
+		    (uint64_t)plane.chunk->size < (uint64_t)plane.chunk->stride * self->height) {
 			pw_stream_queue_buffer(self->stream, self->held_buffer);
 			self->held_buffer = nullptr;
 			if (self->empty_polls++ == 0)
@@ -419,24 +422,6 @@ void PipeWireConsumer::Impl::process(void *data)
 		log_info("[pipewire] first frame: %ux%u stride=%u type=%u planes=%u modifier=0x%llx", view.width,
 			 view.height, view.stride, plane.type, view.dmabuf_planes,
 			 (unsigned long long)view.drm_modifier);
-
-	const uint64_t now = now_monotonic_ns();
-	if (self->last_delivered_ns) {
-		const uint64_t gap = now - self->last_delivered_ns;
-		self->window_sum_gap_ns += gap;
-		self->window_min_gap_ns = std::min(self->window_min_gap_ns, gap);
-		self->window_max_gap_ns = std::max(self->window_max_gap_ns, gap);
-		if (++self->window_gaps >= 600) {
-			log_info("[pipewire] cadence over %u gaps: avg %.1fms min %.1fms max %.1fms", self->window_gaps,
-				 self->window_sum_gap_ns / 1e6 / self->window_gaps, self->window_min_gap_ns / 1e6,
-				 self->window_max_gap_ns / 1e6);
-			self->window_min_gap_ns = UINT64_MAX;
-			self->window_max_gap_ns = 0;
-			self->window_sum_gap_ns = 0;
-			self->window_gaps = 0;
-		}
-	}
-	self->last_delivered_ns = now;
 
 	self->deliver_frame(view);
 }
