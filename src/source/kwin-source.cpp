@@ -292,7 +292,7 @@ void video_tick(void *data, float)
 		return; // Restart on the next tick.
 	}
 
-	if (!self->session && now_ns() >= self->retry_at_ns) {
+	if (!self->session && !self->worker.joinable() && now_ns() >= self->retry_at_ns) {
 		lock.unlock();
 		spawn_attempt(self);
 	}
