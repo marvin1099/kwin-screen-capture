@@ -467,10 +467,18 @@ int main(int argc, char **argv)
 {
 	long socket_argument = -1;
 	for (int i = 1; i < argc; ++i) {
-		if (strncmp(argv[i], "--socket=", 9) == 0)
-			socket_argument = strtol(argv[i] + 9, nullptr, 10);
+		if (strncmp(argv[i], "--socket=", 9) == 0) {
+			char *end = nullptr;
+			errno = 0;
+			socket_argument = strtol(argv[i] + 9, &end, 10);
+			if (errno != 0 || end == argv[i] + 9 || (end && *end != '\0'))
+				socket_argument = -1;
+		}
 	}
-	if (socket_argument < 0) {
+	// The parent passes one end of a freshly created socketpair; anything
+	// below 3 would collide with the standard streams and any invalid
+	// descriptor means the spawn contract is broken.
+	if (socket_argument < 3 || fcntl(static_cast<int>(socket_argument), F_GETFD) == -1) {
 		fprintf(stderr, "usage: obs-kwin-capture-helper --socket=<fd>\n");
 		return 2;
 	}

@@ -453,6 +453,9 @@ bool HelperClient::start(const CaptureSettings &settings, FrameCallback on_frame
 	const auto binary = helper_binary_path();
 	if (!binary.has_value())
 		return fail("cannot locate obs-kwin-capture-helper next to the plugin");
+	std::error_code path_error;
+	if (!std::filesystem::exists(*binary, path_error) || path_error)
+		return fail("obs-kwin-capture-helper is not installed next to the plugin");
 	log_info("[ipc] launching %s", binary->c_str());
 
 	// Bidirectional seqpacket pair; the child keeps one end.
@@ -462,7 +465,7 @@ bool HelperClient::start(const CaptureSettings &settings, FrameCallback on_frame
 
 	// The child's end must survive exec: drop CLOEXEC after fork (the
 	// parent's end keeps it).
-	const int child_fd = pair[1];
+	int child_fd = pair[1];
 
 	pid_t pid = fork();
 	if (pid < 0) {
@@ -480,6 +483,19 @@ bool HelperClient::start(const CaptureSettings &settings, FrameCallback on_frame
 		// the start attempt commits. Orphan detection instead rides
 		// on the socket - when OBS dies, its end closes and the
 		// helper's control read fails, ending the process.
+
+#ifdef __linux__
+		// Move the socket out of the way, then drop every other
+		// inherited descriptor: the helper must not keep references
+		// to OBS's Wayland, PipeWire, or GPU handles after exec.
+		const int transferred = fcntl(child_fd, F_DUPFD, 3);
+		if (transferred >= 0) {
+			close(child_fd);
+			child_fd = transferred;
+			close_range(3, static_cast<unsigned int>(transferred) - 1, 0);
+			close_range(static_cast<unsigned int>(transferred) + 1, ~0U, 0);
+		}
+#endif
 
 		const int flags = fcntl(child_fd, F_GETFD);
 		if (flags >= 0)
