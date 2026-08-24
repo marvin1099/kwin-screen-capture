@@ -41,7 +41,7 @@ namespace obskwin::ipc {
  * slot stable until the helper reuses it two slots later.
  *
  * The helper is killed when this object is destroyed. If OBS dies first,
- * the helper notices via PR_SET_PDEATHSIG and exits on its own.
+ * the control socket closes with it and the helper exits on its own.
  */
 class HelperClient {
 public:

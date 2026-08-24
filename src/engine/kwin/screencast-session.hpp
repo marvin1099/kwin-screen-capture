@@ -41,8 +41,7 @@ namespace obskwin {
  *  - connect_to_compositor() / start_stream() run on the caller's thread.
  *  - After start_stream() succeeds, pump_events() must be invoked
  *    exclusively from one thread (typically the PipeWire loop via
- *    monitor_fd()) until the session is destroyed or stop_stream() is
- *    called.
+ *    monitor_fd()) until the session is destroyed.
  */
 class KwinScreencast {
 public:
