@@ -88,6 +88,8 @@ struct KwinSource {
 	obs_source_t *source;
 
 	std::mutex lock;
+	/// Serializes spawn/destroy so worker joins never race each other.
+	std::mutex lifecycle_mutex;
 	CaptureSettings settings;
 	bool active = false;     ///< Between activate()/deactivate().
 	uint64_t generation = 0; ///< Invalidates superseded start attempts.
@@ -170,10 +172,20 @@ void run_attempt(KwinSource *self, uint64_t generation, const CaptureSettings &a
 /** Launch a start attempt on the worker thread, joining any previous one. */
 void spawn_attempt(KwinSource *self)
 {
-	std::scoped_lock lock(self->lock);
+	// Joining must not happen under self->lock: the worker acquires that
+	// lock to publish its result (and from error callbacks), so waiting
+	// for it while holding it would deadlock.
+	std::scoped_lock lifecycle(self->lifecycle_mutex);
 
-	if (self->worker.joinable())
+	bool join_needed;
+	{
+		std::scoped_lock lock(self->lock);
+		join_needed = self->worker.joinable();
+	}
+	if (join_needed)
 		self->worker.join();
+
+	std::scoped_lock lock(self->lock);
 	if (!self->active)
 		return;
 
@@ -209,10 +221,10 @@ void destroy(void *data)
 		self->active = false;
 		self->generation++; // Invalidate any running attempt.
 	}
+	std::scoped_lock lifecycle(self->lifecycle_mutex);
 	if (self->worker.joinable())
 		self->worker.join();
 
-	std::scoped_lock lock(self->lock);
 	self->session.reset();
 	delete self;
 }
