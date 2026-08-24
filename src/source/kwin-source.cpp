@@ -122,6 +122,19 @@ void query_dmabuf_capabilities(CaptureSettings &settings)
 		bfree(drm_formats);
 		return;
 	}
+	if (transport && strcmp(transport, "shm") == 0) {
+		obskwin::log_info("[source] transport override: shared memory only");
+		bfree(drm_formats);
+		return;
+	}
+
+	collect(kDrmFormatXrgb8888, settings.bgrx_modifiers);
+	collect(kDrmFormatArgb8888, settings.bgra_modifiers);
+	collect(kDrmFormatAbgr8888, settings.rgba_modifiers);
+	collect(kDrmFormatXrgb2101010, settings.xrgb210_modifiers);
+	collect(kDrmFormatXbgr2101010, settings.xbgr210_modifiers);
+	bfree(drm_formats);
+
 	if (transport && strcmp(transport, "linear") == 0) {
 		const auto linear_only = [](std::vector<uint64_t> &mods) {
 			std::vector<uint64_t> keep;
@@ -138,13 +151,6 @@ void query_dmabuf_capabilities(CaptureSettings &settings)
 		linear_only(settings.xbgr210_modifiers);
 		obskwin::log_info("[source] transport override: linear dmabuf layouts only");
 	}
-
-	collect(kDrmFormatXrgb8888, settings.bgrx_modifiers);
-	collect(kDrmFormatArgb8888, settings.bgra_modifiers);
-	collect(kDrmFormatAbgr8888, settings.rgba_modifiers);
-	collect(kDrmFormatXrgb2101010, settings.xrgb210_modifiers);
-	collect(kDrmFormatXbgr2101010, settings.xbgr210_modifiers);
-	bfree(drm_formats);
 
 	settings.allow_dmabuf = !settings.bgrx_modifiers.empty() || !settings.bgra_modifiers.empty() ||
 				!settings.rgba_modifiers.empty() || !settings.xrgb210_modifiers.empty() ||
