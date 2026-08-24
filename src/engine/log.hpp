@@ -21,18 +21,90 @@
 
 /**
  * @file log.hpp
- * @brief Logging seam between the capture engine and libobs.
+ * @brief Logging seam between the capture engine and its host.
  *
- * Engine code logs through this header so it never needs to include
- * <obs.h> directly; swapping to a different sink would only require
- * touching this file.
+ * Engine code logs through this header so it never includes host headers:
+ * the plugin binary routes messages into libobs' blog(), while the helper
+ * process writes to stderr. The sink is process-global and defaults to
+ * stderr, so engine-only binaries work without any setup.
  */
 
-#include <util/base.h>
-
-#include <plugin-support.h>
+#include <atomic>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <string>
 
 namespace obskwin {
+
+enum class LogLevel {
+	Info,
+	Warning,
+	Error,
+};
+
+/// Signature of a log message sink; receives the formatted message.
+using LogSink = void (*)(LogLevel level, const char *message);
+
+namespace detail {
+
+/// Active sink; never null after static initialization.
+inline std::atomic<LogSink> &active_sink()
+{
+	static std::atomic<LogSink> sink = nullptr;
+	return sink;
+}
+
+/// Fallback used until a host installs a sink (and whenever it uninstalls).
+inline void stderr_sink(LogLevel level, const char *message)
+{
+	const char *label = "info";
+	switch (level) {
+	case LogLevel::Info:
+		label = "info";
+		break;
+	case LogLevel::Warning:
+		label = "warning";
+		break;
+	case LogLevel::Error:
+		label = "error";
+		break;
+	}
+	fprintf(stderr, "obskwin %s: %s\n", label, message);
+}
+
+inline void emit(LogLevel level, const char *format, va_list args) __attribute__((format(printf, 2, 0)));
+
+inline void emit(LogLevel level, const char *format, va_list args)
+{
+	char stack_buffer[512];
+	va_list copy;
+	va_copy(copy, args);
+	const int needed = vsnprintf(stack_buffer, sizeof(stack_buffer), format, copy);
+	va_end(copy);
+
+	LogSink sink = active_sink().load(std::memory_order_relaxed);
+	if (!sink)
+		sink = stderr_sink;
+
+	if (needed >= 0 && static_cast<size_t>(needed) < sizeof(stack_buffer)) {
+		sink(level, stack_buffer);
+		return;
+	}
+
+	std::string heap(static_cast<size_t>(needed) + 1, '\0');
+	vsnprintf(heap.data(), heap.size(), format, args);
+	sink(level, heap.c_str());
+}
+
+} // namespace detail
+
+/** Install @p sink for all subsequent engine log output; null restores stderr. */
+inline void set_log_sink(LogSink sink)
+{
+	detail::active_sink().store(sink ? sink : detail::stderr_sink, std::memory_order_relaxed);
+}
+
 inline void log_info(const char *format, ...) __attribute__((format(printf, 1, 2)));
 inline void log_warning(const char *format, ...) __attribute__((format(printf, 1, 2)));
 inline void log_error(const char *format, ...) __attribute__((format(printf, 1, 2)));
@@ -41,7 +113,7 @@ inline void log_info(const char *format, ...)
 {
 	va_list args;
 	va_start(args, format);
-	blogva(LOG_INFO, format, args);
+	detail::emit(LogLevel::Info, format, args);
 	va_end(args);
 }
 
@@ -49,7 +121,7 @@ inline void log_warning(const char *format, ...)
 {
 	va_list args;
 	va_start(args, format);
-	blogva(LOG_WARNING, format, args);
+	detail::emit(LogLevel::Warning, format, args);
 	va_end(args);
 }
 
@@ -57,7 +129,7 @@ inline void log_error(const char *format, ...)
 {
 	va_list args;
 	va_start(args, format);
-	blogva(LOG_ERROR, format, args);
+	detail::emit(LogLevel::Error, format, args);
 	va_end(args);
 }
 

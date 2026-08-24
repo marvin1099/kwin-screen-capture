@@ -24,8 +24,11 @@
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
 
+void obskwin_install_plugin_log_sink(void);
+
 bool obs_module_load(void)
 {
+	obskwin_install_plugin_log_sink();
 	kwin_capture_register_source();
 	obs_log(LOG_INFO, "plugin loaded successfully (version %s)", PLUGIN_VERSION);
 	return true;
