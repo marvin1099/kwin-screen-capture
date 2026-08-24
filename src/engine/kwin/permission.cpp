@@ -126,8 +126,34 @@ std::optional<std::string> KwinPermission::desktop_file_exec(const std::filesyst
 	std::string line;
 	while (std::getline(stream, line)) {
 		constexpr const char kExecKey[] = "Exec=";
-		if (line.compare(0, sizeof(kExecKey) - 1, kExecKey) == 0)
-			return line.substr(sizeof(kExecKey) - 1);
+		if (line.compare(0, sizeof(kExecKey) - 1, kExecKey) == 0) {
+			// Undo the desktop entry spec's string escapes so the
+			// value can be compared against raw filesystem paths.
+			std::string value = line.substr(sizeof(kExecKey) - 1);
+			std::string unescaped;
+			unescaped.reserve(value.size());
+			for (size_t i = 0; i < value.size(); ++i) {
+				if (value[i] == '\\' && i + 1 < value.size()) {
+					switch (value[++i]) {
+					case 's':
+						unescaped += ' ';
+						break;
+					case 't':
+						unescaped += '\t';
+						break;
+					case 'n':
+						unescaped += '\n';
+						break;
+					default:
+						unescaped += value[i];
+						break;
+					}
+				} else {
+					unescaped += value[i];
+				}
+			}
+			return unescaped;
+		}
 	}
 	return std::nullopt;
 }
@@ -332,7 +358,32 @@ bool KwinPermission::create_temporary_entry(const std::filesystem::path &dir, co
 	const auto stamp = std::chrono::system_clock::now().time_since_epoch().count();
 	const std::filesystem::path file = dir / (prefix + std::to_string(stamp) + ".desktop");
 
-	const std::string content = std::string("[Desktop Entry]\n") + "Exec=" + exec_path +
+	// The desktop entry spec processes backslash escapes in Exec values;
+	// without them a binary path containing a space would split into
+	// separate arguments and never match the connecting client.
+	std::string escaped_exec;
+	escaped_exec.reserve(exec_path.size());
+	for (char c : exec_path) {
+		switch (c) {
+		case '\\':
+			escaped_exec += "\\\\";
+			break;
+		case ' ':
+			escaped_exec += "\\s";
+			break;
+		case '\t':
+			escaped_exec += "\\t";
+			break;
+		case '\n':
+			escaped_exec += "\\n";
+			break;
+		default:
+			escaped_exec += c;
+			break;
+		}
+	}
+
+	const std::string content = std::string("[Desktop Entry]\n") + "Exec=" + escaped_exec +
 				    "\nX-KDE-Wayland-Interfaces=zkde_screencast_unstable_v1\n"
 				    "Type=Application\n"
 				    "Name=" +
