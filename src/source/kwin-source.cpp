@@ -210,6 +210,10 @@ const char *get_name(void *)
 
 void *create(obs_data_t *, obs_source_t *source)
 {
+	// Screen capture must land on screen immediately; libobs' async
+	// buffering exists for media playback pacing and adds up to seconds
+	// of latency here.
+	obs_source_set_async_unbuffered(source, true);
 	return new KwinSource(source);
 }
 
