@@ -31,6 +31,7 @@
 #include <util/platform.h>
 
 #include "../engine/capture-session.hpp"
+#include "../engine/log.hpp"
 #include "../plugin-support.h"
 
 namespace {
@@ -102,6 +103,12 @@ struct KwinSource {
 	// Frame staging (see lock discipline above).
 	std::vector<uint8_t> buffer;
 	struct obs_source_frame frame = {};
+
+	// Temporary throughput diagnostics.
+	uint64_t probe_frames = 0;
+	uint64_t probe_changed = 0;
+	uint32_t probe_hash = 0;
+	bool probe_seeded = false;
 };
 
 void deliver_frame(KwinSource *self, const VideoFrameView &view)
@@ -130,6 +137,26 @@ void deliver_frame(KwinSource *self, const VideoFrameView &view)
 	// libobs, which then silently drops every async frame (black source).
 	frame.timestamp = now_ns();
 	frame.full_range = true;
+
+	uint32_t hash = 2166136261u;
+	const size_t span = size_t{view.stride} * view.height;
+	const uint8_t *pixels = static_cast<const uint8_t *>(view.data);
+	for (size_t i = 0; i < span; i += 517) {
+		hash ^= pixels[i];
+		hash ^= pixels[i] >> 3;
+		hash *= 16777619u;
+	}
+	if (!self->probe_seeded || hash != self->probe_hash) {
+		self->probe_changed++;
+		self->probe_hash = hash;
+		self->probe_seeded = true;
+	}
+	if (++self->probe_frames % 300 == 0) {
+		obskwin::log_info("[probe] %llu/%llu delivered frames carried new pixels",
+				  (unsigned long long)self->probe_changed, (unsigned long long)self->probe_frames);
+		self->probe_changed = 0;
+		self->probe_frames = 0;
+	}
 
 	obs_source_output_video(self->source, &frame);
 }
