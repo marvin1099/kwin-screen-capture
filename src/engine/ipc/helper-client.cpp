@@ -34,6 +34,7 @@
 #include <spawn.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <thread>
@@ -337,7 +338,12 @@ void HelperClient::Impl::read_loop()
 				view.format = *mapped;
 
 				const uint32_t planes = std::min<uint32_t>(frame.plane_count, 4);
-				for (uint32_t p = 0; p < planes && p < received.fd_count; ++p) {
+				if (static_cast<uint32_t>(received.fd_count) < planes) {
+					log_warning("[ipc] helper sent fewer plane fds than declared");
+					received.close_fds();
+					break;
+				}
+				for (uint32_t p = 0; p < planes; ++p) {
 					view.dmabuf_fds[p] = received.fds[p];
 					received.fds[p] = -1; // Ownership moved into the view.
 					view.dmabuf_strides[p] = frame.dmabuf_strides[p];
@@ -365,6 +371,15 @@ void HelperClient::Impl::read_loop()
 					return;
 				}
 				view.format = *mapped;
+				// Reject declarations that would read past this
+				// slot; acknowledge so the producer's pacing can
+				// continue with the next frame.
+				if (frame.stride == 0 || view.height == 0 ||
+				    static_cast<uint64_t>(frame.stride) * view.height > mapping->slot_size) {
+					log_warning("[ipc] helper frame exceeds shared memory slot bounds");
+					send_message(MessageType::Ack, nullptr, 0, nullptr, 0, nullptr);
+					break;
+				}
 				view.stride = frame.stride;
 				view.data = static_cast<uint8_t *>(mapping->map) +
 					    static_cast<size_t>(frame.shm_slot) * mapping->slot_size;
@@ -391,6 +406,17 @@ void HelperClient::Impl::read_loop()
 			received.close_fds();
 
 			mapping->map_size = static_cast<size_t>(pool.slot_count) * pool.slot_size;
+
+			// The peer sizes its memfd to exactly this layout.
+			// Verify before mapping: touching pages past EOF would
+			// raise SIGBUS, and a zero-sized request is invalid.
+			struct stat st = {};
+			if (pool.slot_count == 0 || pool.slot_size == 0 || fstat(mapping->memfd, &st) != 0 ||
+			    static_cast<uint64_t>(st.st_size) < static_cast<uint64_t>(mapping->map_size)) {
+				log_warning("[ipc] rejecting malformed or undersized shared memory pool");
+				break;
+			}
+
 			mapping->map = mmap(nullptr, mapping->map_size, PROT_READ, MAP_SHARED, mapping->memfd, 0);
 			if (mapping->map == MAP_FAILED) {
 				log_warning("[ipc] failed to map shared memory ring");
