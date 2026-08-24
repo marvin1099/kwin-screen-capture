@@ -388,7 +388,8 @@ bool run_capture(const std::vector<uint8_t> &payload, CaptureRun &run)
 	};
 
 	if (!read_modifiers(settings.bgrx_modifiers) || !read_modifiers(settings.bgra_modifiers) ||
-	    !read_modifiers(settings.rgba_modifiers)) {
+	    !read_modifiers(settings.rgba_modifiers) || !read_modifiers(settings.xrgb210_modifiers) ||
+	    !read_modifiers(settings.xbgr210_modifiers)) {
 		send_message(ipc::MessageType::Error, nullptr, 0, nullptr, 0);
 		return false;
 	}

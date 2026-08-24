@@ -49,7 +49,7 @@
 namespace obskwin::ipc {
 
 constexpr uint32_t kProtocolMagic = 0x4f42534b; // "OBSK"
-constexpr uint32_t kProtocolVersion = 1;
+constexpr uint32_t kProtocolVersion = 2;
 
 /// Upper bound for one framed message payload, strings included.
 constexpr size_t kMaxMessageSize = 4096;
@@ -93,7 +93,7 @@ struct StartPayload {
 	uint32_t output_name_length = 0; ///< Bytes of the name appended here.
 
 	// Modifier lists follow, each as uint32 count + count * uint64,
-	// in order BGRX, BGRA, RGBA. Counts may be zero.
+	// in order BGRX, BGRA, RGBA, XRGB210, XBGR210. Counts may be zero.
 };
 
 /// Client -> helper: end the current capture (helper stays alive).

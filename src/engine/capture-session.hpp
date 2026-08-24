@@ -46,6 +46,8 @@ struct CaptureSettings {
 	std::vector<uint64_t> bgrx_modifiers;
 	std::vector<uint64_t> bgra_modifiers;
 	std::vector<uint64_t> rgba_modifiers;
+	std::vector<uint64_t> xrgb210_modifiers;
+	std::vector<uint64_t> xbgr210_modifiers;
 
 	StreamFormatCapabilities format_capabilities() const
 	{
@@ -54,6 +56,8 @@ struct CaptureSettings {
 		caps.bgrx_modifiers = bgrx_modifiers;
 		caps.bgra_modifiers = bgra_modifiers;
 		caps.rgba_modifiers = rgba_modifiers;
+		caps.xrgb210_modifiers = xrgb210_modifiers;
+		caps.xbgr210_modifiers = xbgr210_modifiers;
 		return caps;
 	}
 };

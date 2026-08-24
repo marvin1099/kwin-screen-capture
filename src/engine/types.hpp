@@ -51,9 +51,11 @@ struct OutputInfo {
  * Values map 1:1 onto libobs video_format entries used by the source layer.
  */
 enum class VideoPixelFormat {
-	BGRX, ///< VIDEO_FORMAT_BGRX - 4 bytes/px, byte order B,G,R,x.
-	BGRA, ///< VIDEO_FORMAT_BGRA - 4 bytes/px, byte order B,G,R,A.
-	RGBA, ///< VIDEO_FORMAT_RGBA - 4 bytes/px, byte order R,G,B,A.
+	BGRX,    ///< VIDEO_FORMAT_BGRX - 4 bytes/px, byte order B,G,R,x.
+	BGRA,    ///< VIDEO_FORMAT_BGRA - 4 bytes/px, byte order B,G,R,A.
+	RGBA,    ///< VIDEO_FORMAT_RGBA - 4 bytes/px, byte order R,G,B,A.
+	XRGB210, ///< 2:10:10:10 packed word, x:R:G:B little-endian.
+	XBGR210, ///< 2:10:10:10 packed word, x:B:G:R little-endian.
 };
 
 /// DRM fourcc code ('XRGB8888' etc.) identifying a single-plane layout.
@@ -65,10 +67,13 @@ constexpr uint32_t drm_fourcc(char a, char b, char c, char d)
 }
 
 // Byte-order equivalents of our pixel formats (little-endian words):
-//   XRGB8888 -> bytes B G R x, ARGB8888 -> B G R A, ABGR8888 -> R G B A.
+//   XRGB8888 -> bytes B G R x, ARGB8888 -> B G R A, ABGR8888 -> R G B A,
+//   XRGB2101010 / XBGR2101010 -> same byte order at 2:10:10:10 depth.
 constexpr uint32_t kDrmFormatXrgb8888 = drm_fourcc('X', 'R', '2', '4');
 constexpr uint32_t kDrmFormatArgb8888 = drm_fourcc('A', 'R', '2', '4');
 constexpr uint32_t kDrmFormatAbgr8888 = drm_fourcc('A', 'B', '2', '4');
+constexpr uint32_t kDrmFormatXrgb2101010 = drm_fourcc('X', 'R', '3', '0');
+constexpr uint32_t kDrmFormatXbgr2101010 = drm_fourcc('X', 'B', '3', '0');
 
 /// Sentinel modifier meaning "no explicit modifier" (implicit layout).
 constexpr uint64_t kDrmModifierInvalid = (1ULL << 56) - 1;

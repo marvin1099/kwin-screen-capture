@@ -57,6 +57,10 @@ std::optional<VideoPixelFormat> translate_format(uint32_t spa_format)
 		return VideoPixelFormat::BGRA;
 	case SPA_VIDEO_FORMAT_RGBA:
 		return VideoPixelFormat::RGBA;
+	case SPA_VIDEO_FORMAT_xRGB_210LE:
+		return VideoPixelFormat::XRGB210;
+	case SPA_VIDEO_FORMAT_xBGR_210LE:
+		return VideoPixelFormat::XBGR210;
 	default:
 		return std::nullopt;
 	}
@@ -71,6 +75,10 @@ uint32_t translate_to_drm_fourcc(VideoPixelFormat format)
 		return kDrmFormatArgb8888;
 	case VideoPixelFormat::RGBA:
 		return kDrmFormatAbgr8888;
+	case VideoPixelFormat::XRGB210:
+		return kDrmFormatXrgb2101010;
+	case VideoPixelFormat::XBGR210:
+		return kDrmFormatXbgr2101010;
 	}
 	return 0;
 }
@@ -84,6 +92,10 @@ const char *format_name(VideoPixelFormat format)
 		return "BGRA";
 	case VideoPixelFormat::RGBA:
 		return "RGBA";
+	case VideoPixelFormat::XRGB210:
+		return "XRGB210";
+	case VideoPixelFormat::XBGR210:
+		return "XBGR210";
 	}
 	return "?";
 }
@@ -530,13 +542,19 @@ bool PipeWireConsumer::start(uint32_t node_id, uint64_t object_serial, const Str
 		// modifier list carry a modifier enumeration so the compositor
 		// may allocate GPU buffers we can import; the others fall back
 		// to shared memory.
-		const std::vector<uint64_t> *modifier_lists[3] = {
+		// 10-bit layouts lead the offer: on an HDR-enabled output
+		// KWin accepts the first matching format and would otherwise
+		// downconvert to 8-bit. On SDR outputs nothing matches the
+		// 10-bit objects and negotiation falls through.
+		const std::vector<uint64_t> *modifier_lists[5] = {
+			caps.allow_dmabuf ? &caps.xrgb210_modifiers : nullptr,
+			caps.allow_dmabuf ? &caps.xbgr210_modifiers : nullptr,
 			caps.allow_dmabuf ? &caps.bgrx_modifiers : nullptr,
 			caps.allow_dmabuf ? &caps.bgra_modifiers : nullptr,
 			caps.allow_dmabuf ? &caps.rgba_modifiers : nullptr,
 		};
-		const uint32_t spa_formats[3] = {SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_RGBA};
-
+		const uint32_t spa_formats[5] = {SPA_VIDEO_FORMAT_xRGB_210LE, SPA_VIDEO_FORMAT_xBGR_210LE,
+						 SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_RGBA};
 		std::array<uint8_t, kPodBufferSize> pod_buffer;
 		struct spa_pod_builder builder = SPA_POD_BUILDER_INIT(pod_buffer.data(), pod_buffer.size());
 
@@ -550,9 +568,9 @@ bool PipeWireConsumer::start(uint32_t node_id, uint64_t object_serial, const Str
 		const struct spa_fraction framerate_min = SPA_FRACTION(0, 1);
 		const struct spa_fraction framerate_max = SPA_FRACTION(INT32_MAX, 1);
 
-		const struct spa_pod *params[3];
+		const struct spa_pod *params[5];
 		uint32_t n_params = 0;
-		for (uint32_t i = 0; i < 3; ++i) {
+		for (uint32_t i = 0; i < 5; ++i) {
 			struct spa_pod_frame format_frame;
 			spa_pod_builder_push_object(&builder, &format_frame, SPA_TYPE_OBJECT_Format,
 						    SPA_PARAM_EnumFormat);

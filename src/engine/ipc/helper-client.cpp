@@ -298,6 +298,10 @@ void HelperClient::Impl::read_loop()
 					view.format = VideoPixelFormat::BGRA;
 				else if (view.drm_format == kDrmFormatAbgr8888)
 					view.format = VideoPixelFormat::RGBA;
+				else if (view.drm_format == kDrmFormatXrgb2101010)
+					view.format = VideoPixelFormat::XRGB210;
+				else if (view.drm_format == kDrmFormatXbgr2101010)
+					view.format = VideoPixelFormat::XBGR210;
 
 				const uint32_t planes = std::min<uint32_t>(frame.plane_count, 4);
 				for (uint32_t p = 0; p < planes && p < received.fd_count; ++p) {
@@ -325,6 +329,10 @@ void HelperClient::Impl::read_loop()
 					view.format = VideoPixelFormat::BGRA;
 				else if (view.drm_format == kDrmFormatAbgr8888)
 					view.format = VideoPixelFormat::RGBA;
+				else if (view.drm_format == kDrmFormatXrgb2101010)
+					view.format = VideoPixelFormat::XRGB210;
+				else if (view.drm_format == kDrmFormatXbgr2101010)
+					view.format = VideoPixelFormat::XBGR210;
 				view.stride = frame.stride;
 				view.data = static_cast<uint8_t *>(shm_map) +
 					    static_cast<size_t>(frame.shm_slot) * shm_slot_size;
@@ -502,6 +510,8 @@ bool HelperClient::start(const CaptureSettings &settings, FrameCallback on_frame
 	append_modifiers(settings.bgrx_modifiers);
 	append_modifiers(settings.bgra_modifiers);
 	append_modifiers(settings.rgba_modifiers);
+	append_modifiers(settings.xrgb210_modifiers);
+	append_modifiers(settings.xbgr210_modifiers);
 
 	if (!impl_->send_message(MessageType::Start, payload.data(), payload.size(), nullptr, 0, error_out))
 		return fail(*error_out);

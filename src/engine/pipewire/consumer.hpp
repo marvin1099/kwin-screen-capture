@@ -54,9 +54,11 @@ struct ExternalEventSource {
  */
 struct StreamFormatCapabilities {
 	bool allow_dmabuf = false;
-	std::vector<uint64_t> bgrx_modifiers; ///< DRM_FORMAT_XRGB8888 layouts.
-	std::vector<uint64_t> bgra_modifiers; ///< DRM_FORMAT_ARGB8888 layouts.
-	std::vector<uint64_t> rgba_modifiers; ///< DRM_FORMAT_ABGR8888 layouts.
+	std::vector<uint64_t> bgrx_modifiers;    ///< DRM_FORMAT_XRGB8888 layouts.
+	std::vector<uint64_t> bgra_modifiers;    ///< DRM_FORMAT_ARGB8888 layouts.
+	std::vector<uint64_t> rgba_modifiers;    ///< DRM_FORMAT_ABGR8888 layouts.
+	std::vector<uint64_t> xrgb210_modifiers; ///< DRM_FORMAT_XRGB2101010 layouts.
+	std::vector<uint64_t> xbgr210_modifiers; ///< DRM_FORMAT_XBGR2101010 layouts.
 };
 
 /**

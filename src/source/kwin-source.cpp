@@ -48,6 +48,8 @@ using obskwin::VideoPixelFormat;
 using obskwin::ipc::HelperClient;
 using obskwin::kDrmFormatAbgr8888;
 using obskwin::kDrmFormatArgb8888;
+using obskwin::kDrmFormatXbgr2101010;
+using obskwin::kDrmFormatXrgb2101010;
 using obskwin::kDrmFormatXrgb8888;
 using obskwin::kDrmModifierInvalid;
 
@@ -80,6 +82,8 @@ void query_dmabuf_capabilities(CaptureSettings &settings)
 	settings.bgrx_modifiers.clear();
 	settings.bgra_modifiers.clear();
 	settings.rgba_modifiers.clear();
+	settings.xrgb210_modifiers.clear();
+	settings.xbgr210_modifiers.clear();
 
 	enum gs_dmabuf_flags flags = GS_DMABUF_FLAG_NONE;
 	uint32_t *drm_formats = nullptr;
@@ -130,19 +134,26 @@ void query_dmabuf_capabilities(CaptureSettings &settings)
 		linear_only(settings.bgrx_modifiers);
 		linear_only(settings.bgra_modifiers);
 		linear_only(settings.rgba_modifiers);
+		linear_only(settings.xrgb210_modifiers);
+		linear_only(settings.xbgr210_modifiers);
 		obskwin::log_info("[source] transport override: linear dmabuf layouts only");
 	}
 
 	collect(kDrmFormatXrgb8888, settings.bgrx_modifiers);
 	collect(kDrmFormatArgb8888, settings.bgra_modifiers);
 	collect(kDrmFormatAbgr8888, settings.rgba_modifiers);
+	collect(kDrmFormatXrgb2101010, settings.xrgb210_modifiers);
+	collect(kDrmFormatXbgr2101010, settings.xbgr210_modifiers);
 	bfree(drm_formats);
 
 	settings.allow_dmabuf = !settings.bgrx_modifiers.empty() || !settings.bgra_modifiers.empty() ||
-				!settings.rgba_modifiers.empty();
-	obskwin::log_info("[source] dmabuf capabilities: %s (%zu/%zu/%zu modifiers for BGRX/BGRA/RGBA)",
-			  settings.allow_dmabuf ? "usable" : "no matching formats", settings.bgrx_modifiers.size(),
-			  settings.bgra_modifiers.size(), settings.rgba_modifiers.size());
+				!settings.rgba_modifiers.empty() || !settings.xrgb210_modifiers.empty() ||
+				!settings.xbgr210_modifiers.empty();
+	obskwin::log_info(
+		"[source] dmabuf capabilities: %s (%zu/%zu/%zu/%zu/%zu modifiers for BGRX/BGRA/RGBA/XRGB210/XBGR210)",
+		settings.allow_dmabuf ? "usable" : "no matching formats", settings.bgrx_modifiers.size(),
+		settings.bgra_modifiers.size(), settings.rgba_modifiers.size(), settings.xrgb210_modifiers.size(),
+		settings.xbgr210_modifiers.size());
 }
 
 /**
@@ -220,6 +231,12 @@ enum gs_color_format gs_format(VideoPixelFormat format)
 		return GS_BGRA;
 	case VideoPixelFormat::RGBA:
 		return GS_RGBA;
+	case VideoPixelFormat::XRGB210:
+	case VideoPixelFormat::XBGR210:
+		// libobs has no x-form 10:10:10 entry; RGB10_A2 keeps the
+		// 32-bit word width and full channel depth. Channel order
+		// follows the imported DRM fourcc, not this hint.
+		return GS_R10G10B10A2;
 	}
 	return GS_UNKNOWN;
 }
