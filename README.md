@@ -1,6 +1,14 @@
-# obs-kwin-capture
+# KWin Screen Capture
 
 **Direct KWin screen capture for OBS Studio on Linux/KDE Plasma (Wayland).**
+
+> **AI disclosure:** This project was mainly generated with AI.
+> Architecture, implementation, and debugging were done in an interactive
+> LLM pair-programming session, directed, tested, and validated by hand.
+> It's a tool I wanted, and I'm sharing it in case it's useful to others.
+>
+> I take responsibility for all AI-generated code and will provide bug
+> fixes as needed.
 
 This plugin adds an OBS source that captures monitors by talking to KWin's
 private `zkde_screencast_unstable_v1` Wayland protocol directly and pulling
@@ -24,13 +32,29 @@ portal service misbehaves.
   on every new stream; this plugin talks to KWin directly and just runs.
 - **A shorter, more direct pipeline.** Frames come straight out of the
   compositor over PipeWire instead of being relayed through
-  xdg-desktop-portal. That removes an entire moving part - fewer places
+  xdg-desktop-portal. That removes an entire moving part; fewer places
   for things to go wrong (no guarantees, but it is less machinery).
 - **Stable under heavy compositing.** The portal ScreenCast path is known
   to flicker when the desktop does a lot of compositing at once (heavy
   blur effects, for example). This has not been observed with the direct
-  path - possibly luck, but the shorter pipeline gives fewer reasons for
+  path, possibly luck, but the shorter pipeline gives fewer reasons for
   it to happen.
+
+### Download precompiled
+
+Releases are published on Codeberg:
+<https://codeberg.org/marvin1099/kwin-screen-capture/releases>
+
+Download the `kwin-screen-capture-<version>-linux-x86_64.tar.gz` archive,
+extract it into your plugin directory, and restart OBS:
+
+```sh
+mkdir -p ~/.config/obs-studio/plugins
+tar -xzf kwin-screen-capture-<version>-linux-x86_64.tar.gz \
+  -C ~/.config/obs-studio/plugins
+```
+
+The archive contains the plugin and its helper binary; no build step needed.
 
 ## Features
 
@@ -38,7 +62,7 @@ portal service misbehaves.
 - DMA-BUF zero-copy: frames are imported as GPU textures, never copied on
   the CPU; automatic fallback to shared memory when imports fail
 - **Capture OBS** mode: routes the capture through a small helper process
-  so KWin's screencast filter no longer hides OBS itself - enable it to
+  so KWin's screencast filter no longer hides OBS itself; enable it to
   record OBS while it records the screen (see below)
 - Cursor rendered into the stream or hidden entirely
 - Outputs ordered by KDE's user-visible arrangement (`kde_output_order_v1`)
@@ -51,7 +75,7 @@ portal service misbehaves.
 ## Requirements
 
 - KDE Plasma / KWin on Wayland (Plasma 6.x recommended)
-- OBS Studio 28+ (libobs) - tested against 32.x
+- OBS Studio 28+ (libobs), tested against 32.x
 - PipeWire 0.3.49+
 - wayland-client 1.20+
 
@@ -86,7 +110,7 @@ Then restart OBS and add the source **"ZKDE Screencast Protocol"**.
 ## Recording OBS itself (helper mode)
 
 KWin's screencast filter removes any window whose surface belongs to the
-recording client - so in direct mode OBS is invisible in its own capture.
+recording client, so in direct mode OBS is invisible in its own capture.
 Enable the **Capture OBS (helper process)** checkbox in the source
 properties to work around this:
 
@@ -114,7 +138,7 @@ binary. The plugin handles this automatically:
    packaging it), it is used as-is.
 2. Otherwise the plugin maintains its own dedicated entry file under
    `$XDG_DATA_HOME/applications/` pointing at the running OBS binary.
-   Existing `.desktop` files - of OBS or any other application - are never
+   Existing `.desktop` files (of OBS or any other application) are never
    modified or shadowed, so user and administrator customizations stay
    intact. The very first capture after a fresh entry may be delayed ~3
    seconds while KWin picks up the new file; stale entries from removed
@@ -168,7 +192,7 @@ Wayland protocol marshalling code is generated at build time with
   next steps; the engine already speaks the required protocol version.
 - HDR/10-bit pixels are fully plumbed on the OBS side, but KWin 6.7
   publishes only 8-bit (`BGRx`/`BGRA`) screencast formats even when an
-  output runs in PQ - the plugin upgrades automatically once that changes.
+  output runs in PQ; the plugin upgrades automatically once that changes.
   An SDR capture in a Rec. 2100 PQ canvas looks slightly dimmer because
   SDR content is tone-mapped at the configured SDR white level.
 - The private protocol may change across KWin releases without notice; the
