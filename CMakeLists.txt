@@ -191,3 +191,26 @@ add_custom_target(
           "$ENV{HOME}/.config/obs-studio/plugins/${PROJECT_NAME}"
   DEPENDS ${PROJECT_NAME}
   COMMENT "Installing plugin to ~/.config/obs-studio/plugins/${PROJECT_NAME}")
+
+# ---------------------------------------------------------------------------
+# Release archive
+#
+# Packages the install layout into dist/kwin-screen-capture-<version>-linux-
+# <arch>.tar.gz with the plugin directory as the single top-level entry, so
+# the archive extracts straight into ~/.config/obs-studio/plugins/; writes a
+# matching .sha256 checksum file next to it.
+# ---------------------------------------------------------------------------
+string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" OBSKWIN_ARCH)
+set(OBSKWIN_ARCHIVE_NAME kwin-screen-capture-${PROJECT_VERSION}-linux-${OBSKWIN_ARCH})
+add_custom_target(
+  archive
+  COMMAND "${CMAKE_COMMAND}" -E rm -rf "${CMAKE_BINARY_DIR}/dist"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/dist"
+  COMMAND "${CMAKE_COMMAND}" --install "${CMAKE_BINARY_DIR}" --prefix
+          "${CMAKE_BINARY_DIR}/dist/${PROJECT_NAME}"
+  COMMAND
+    /bin/sh -c
+    "cd '${CMAKE_BINARY_DIR}/dist' && '${CMAKE_COMMAND}' -E tar czf '${OBSKWIN_ARCHIVE_NAME}.tar.gz' '${PROJECT_NAME}' && sha256sum '${OBSKWIN_ARCHIVE_NAME}.tar.gz' > '${OBSKWIN_ARCHIVE_NAME}.tar.gz.sha256'"
+  DEPENDS ${PROJECT_NAME} obs-kwin-capture-helper
+  COMMENT "Packaging ${OBSKWIN_ARCHIVE_NAME}.tar.gz"
+  VERBATIM)
