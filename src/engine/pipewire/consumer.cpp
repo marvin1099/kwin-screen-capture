@@ -431,7 +431,7 @@ void PipeWireConsumer::Impl::process(void *data)
 
 void PipeWireConsumer::Impl::external_fd_ready(void *data, int fd, uint32_t mask)
 {
-	UNUSED_PARAMETER(fd);
+	(void)fd;
 	auto *self = static_cast<Impl *>(data);
 
 	if (mask & SPA_IO_IN) {

@@ -32,6 +32,7 @@
 #include <util/platform.h>
 
 #include "../engine/capture-session.hpp"
+#include "../engine/ipc/helper-client.hpp"
 #include "../engine/log.hpp"
 #include "../plugin-support.h"
 
@@ -44,6 +45,7 @@ using obskwin::CursorMode;
 using obskwin::OutputInfo;
 using obskwin::VideoFrameView;
 using obskwin::VideoPixelFormat;
+using obskwin::ipc::HelperClient;
 using obskwin::kDrmFormatAbgr8888;
 using obskwin::kDrmFormatArgb8888;
 using obskwin::kDrmFormatXrgb8888;
@@ -165,9 +167,11 @@ struct KwinSource {
 	/// Serializes spawn/destroy so worker joins never race each other.
 	std::mutex lifecycle_mutex;
 	CaptureSettings settings;
+	bool use_helper = false; ///< Run the capture inside a helper process.
 	bool active = false;     ///< Between activate()/deactivate().
 	uint64_t generation = 0; ///< Invalidates superseded start attempts.
 	std::unique_ptr<CaptureSession> session;
+	std::unique_ptr<HelperClient> helper;
 	std::thread worker;
 	bool session_dead = false; ///< Engine reported fatal; drop at next tick.
 	std::string last_error;
@@ -309,33 +313,51 @@ void deliver_frame(KwinSource *self, const VideoFrameView &view)
  * Blocking start attempt executed on the worker thread. Results are only
  * committed if our generation is still current afterwards.
  */
-void run_attempt(KwinSource *self, uint64_t generation, const CaptureSettings &attempt_settings)
+void run_attempt(KwinSource *self, uint64_t generation, const CaptureSettings &attempt_settings, bool use_helper)
 {
 	auto session = std::make_unique<CaptureSession>();
+	auto helper = std::make_unique<HelperClient>();
 	std::string error;
 
-	const bool ok = session->start(
-		attempt_settings, [self](const VideoFrameView &view) { deliver_frame(self, view); },
-		[self](const std::string &message) {
-			// Fatal errors surface on engine threads where tearing
-			// down would self-deadlock. Record the failure; the
-			// owning thread drops the session at the next tick.
-			std::scoped_lock lock(self->lock);
-			self->last_error = message;
-			self->retry_at_ns = now_ns();
-			self->session_dead = true;
-		},
-		&error);
+	const auto on_frame = [self](const VideoFrameView &view) {
+		deliver_frame(self, view);
+	};
+	const auto on_error = [self](const std::string &message) {
+		// Fatal errors surface on engine threads where tearing down
+		// would self-deadlock. Record the failure; the owning thread
+		// drops the capture at the next tick.
+		std::scoped_lock lock(self->lock);
+		self->last_error = message;
+		self->retry_at_ns = now_ns();
+		self->session_dead = true;
+	};
+
+	bool ok;
+	if (use_helper) {
+		ok = helper->start(attempt_settings, on_frame, on_error, &error);
+	} else {
+		ok = session->start(attempt_settings, std::move(on_frame), std::move(on_error), &error);
+	}
 
 	std::scoped_lock lock(self->lock);
 	if (generation != self->generation)
-		return; // Superseded meanwhile; the session dies with us.
+		return; // Superseded meanwhile; the capture dies with us.
 
 	if (ok) {
-		self->session = std::move(session);
+		if (use_helper) {
+			self->helper = std::move(helper);
+			self->session.reset();
+		} else {
+			self->session = std::move(session);
+			self->helper.reset();
+		}
 		self->last_error.clear();
+		// A stale flag from the previous incarnation would make the
+		// next tick tear this fresh capture right back down.
+		self->session_dead = false;
 	} else {
 		self->last_error = error;
+		obskwin::log_warning("[source] attempt failed: %s", error.c_str());
 		self->retry_at_ns = now_ns() + nanoseconds(kRetryDelay);
 	}
 }
@@ -356,18 +378,38 @@ void spawn_attempt(KwinSource *self)
 	if (join_needed)
 		self->worker.join();
 
+	// Take the previous capture out of the source state so it can be
+	// torn down WITHOUT self->lock held below: its reader thread reports
+	// its last error through a callback that needs that lock, and the
+	// teardown's joins would otherwise wait on each other forever.
+	std::unique_ptr<CaptureSession> dead_session;
+	std::unique_ptr<HelperClient> dead_helper;
+	uint64_t generation = 0;
+	CaptureSettings attempt_settings;
+	bool use_helper = false;
+	{
+		std::scoped_lock lock(self->lock);
+		if (!self->active)
+			return;
+
+		dead_session = std::move(self->session);
+		dead_helper = std::move(self->helper);
+		self->session_dead = false;
+		self->generation++;
+		generation = self->generation;
+		attempt_settings = self->settings;
+		use_helper = self->use_helper;
+	}
+	dead_session.reset();
+	dead_helper.reset();
+
 	std::scoped_lock lock(self->lock);
-	if (!self->active)
-		return;
+	if (!self->active || generation != self->generation)
+		return; // Superseded meanwhile; nothing was started.
 
-	self->session.reset(); // Previous incarnation, if any.
-	self->session_dead = false;
-	self->generation++;
-	const uint64_t generation = self->generation;
-	const CaptureSettings attempt_settings = self->settings;
-
-	self->worker = std::thread(
-		[self, generation, attempt_settings]() { run_attempt(self, generation, attempt_settings); });
+	self->worker = std::thread([self, generation, attempt_settings, use_helper]() {
+		run_attempt(self, generation, attempt_settings, use_helper);
+	});
 }
 
 // ---------------------------------------------------------------------------
@@ -389,9 +431,15 @@ void release_render_state(KwinSource *self)
 	self->out_height = 0;
 }
 
-void *create(obs_data_t *, obs_source_t *source)
+void apply_settings(KwinSource *self, obs_data_t *settings);
+
+void *create(obs_data_t *settings, obs_source_t *source)
 {
-	return new KwinSource(source);
+	auto *self = new KwinSource(source);
+	// Saved properties must take effect on session load; update() only
+	// fires when the user edits them.
+	apply_settings(self, settings);
+	return self;
 }
 
 void destroy(void *data)
@@ -407,6 +455,7 @@ void destroy(void *data)
 		self->worker.join();
 
 	self->session.reset();
+	self->helper.reset();
 
 	obs_enter_graphics();
 	release_render_state(self);
@@ -464,6 +513,11 @@ void apply_settings(KwinSource *self, obs_data_t *settings)
 	self->settings.output_name = obs_data_get_string(settings, "output");
 	self->settings.cursor = obs_data_get_bool(settings, "capture_cursor") ? CursorMode::Embedded
 									      : CursorMode::Hidden;
+	const bool use_helper = obs_data_get_bool(settings, "use_helper");
+	if (use_helper != self->use_helper) {
+		self->use_helper = use_helper;
+		obskwin::log_info("[source] helper process mode %s", use_helper ? "enabled" : "disabled");
+	}
 }
 
 void update(void *data, obs_data_t *settings)
@@ -485,24 +539,42 @@ void video_tick(void *data, float)
 {
 	auto *self = static_cast<KwinSource *>(data);
 
-	std::unique_lock lock(self->lock);
-
+	// All teardowns below join engine threads whose callbacks publish
+	// through self->lock, so this function never holds that lock while
+	// waiting on them.
 	if (!self->active)
 		return;
 
-	// Drop a poisoned session here on the owning thread rather than inside
-	// the engine callback that reported the failure. Holding the lock is
-	// safe: the one-shot error callback that set the flag has completed.
-	if (self->session_dead && self->session) {
-		self->session.reset();
-		self->session_dead = false;
-		return; // Restart on the next tick.
-	}
+	// Drop a poisoned capture here on the owning thread rather than
+	// inside the engine callback that reported the failure. The reset
+	// runs WITHOUT the lock: teardown joins threads whose error
+	// callbacks need that same lock to finish publishing.
+	std::unique_ptr<CaptureSession> dead_session;
+	std::unique_ptr<HelperClient> dead_helper;
+	{
+		std::scoped_lock lock(self->lock);
+		if (!self->active)
+			return;
 
-	if (!self->session && !self->worker.joinable() && now_ns() >= self->retry_at_ns) {
-		lock.unlock();
-		spawn_attempt(self);
+		if (self->session_dead && (self->session || self->helper)) {
+			dead_session = std::move(self->session);
+			dead_helper = std::move(self->helper);
+			self->session_dead = false;
+		}
 	}
+	dead_session.reset();
+	dead_helper.reset();
+	if (dead_session || dead_helper)
+		return; // Restart on the next tick.
+
+	bool respawn_now = false;
+	{
+		std::scoped_lock lock(self->lock);
+		respawn_now = !self->session && !self->helper && !self->worker.joinable() &&
+			      now_ns() >= self->retry_at_ns;
+	}
+	if (respawn_now)
+		spawn_attempt(self);
 }
 
 obs_properties_t *get_properties(void *)
@@ -537,6 +609,9 @@ obs_properties_t *get_properties(void *)
 	obs_property_t *cursor = obs_properties_add_bool(props, "capture_cursor", obs_module_text("Capture.Cursor"));
 	obs_property_set_long_description(cursor, obs_module_text("Cursor.Tooltip"));
 
+	obs_property_t *helper = obs_properties_add_bool(props, "use_helper", obs_module_text("Capture.OBS"));
+	obs_property_set_long_description(helper, obs_module_text("Helper.Tooltip"));
+
 	obs_properties_add_text(props, "description", obs_module_text("Description"), OBS_TEXT_INFO);
 
 	return props;
@@ -546,9 +621,10 @@ void get_defaults(obs_data_t *settings)
 {
 	obs_data_set_default_string(settings, "output", "");
 	obs_data_set_default_bool(settings, "capture_cursor", true);
+	obs_data_set_default_bool(settings, "use_helper", false);
 }
 
-void video_render(void *data, gs_effect_t *effect)
+void video_render(void *data, gs_effect_t *)
 {
 	auto *self = static_cast<KwinSource *>(data);
 
