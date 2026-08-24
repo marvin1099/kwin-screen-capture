@@ -90,9 +90,6 @@ public:
 	/** Outputs currently exposed by KWin (fresh probe connection). */
 	static std::vector<OutputInfo> enumerate_outputs();
 
-	/** Whether a KWin screencast extension was detected on the session bus. */
-	static bool kwin_available();
-
 	/**
 	 * @brief Begin capturing the configured target.
 	 *
