@@ -94,9 +94,8 @@ struct KwinScreencast::Impl {
 	static void registry_global(void *data, struct wl_registry *reg, uint32_t name, const char *interface,
 				    uint32_t version);
 	static void registry_global_remove(void *data, struct wl_registry *reg, uint32_t name);
-	static void output_geometry(void *data, struct wl_output *output, int32_t x, int32_t y, int32_t pw,
-				    int32_t ph, int32_t subpixel, const char *make, const char *model,
-				    int32_t transform);
+	static void output_geometry(void *data, struct wl_output *output, int32_t x, int32_t y, int32_t pw, int32_t ph,
+				    int32_t subpixel, const char *make, const char *model, int32_t transform);
 	static void output_mode(void *data, struct wl_output *output, uint32_t flags, int32_t width, int32_t height,
 				int32_t refresh);
 	static void output_done(void *data, struct wl_output *output);
@@ -121,15 +120,15 @@ struct KwinScreencast::Impl {
 	}
 };
 
-void KwinScreencast::Impl::registry_global(void *data, struct wl_registry *reg, uint32_t name,
-					   const char *interface, uint32_t version)
+void KwinScreencast::Impl::registry_global(void *data, struct wl_registry *reg, uint32_t name, const char *interface,
+					   uint32_t version)
 {
 	auto *self = static_cast<Impl *>(data);
 
 	if (strcmp(interface, zkde_screencast_unstable_v1_interface.name) == 0) {
 		const uint32_t bind_version = std::min(version, kScreencastMaxVersion);
-		self->screencast_manager = static_cast<struct zkde_screencast_unstable_v1 *>(wl_registry_bind(
-			reg, name, &zkde_screencast_unstable_v1_interface, bind_version));
+		self->screencast_manager = static_cast<struct zkde_screencast_unstable_v1 *>(
+			wl_registry_bind(reg, name, &zkde_screencast_unstable_v1_interface, bind_version));
 		log_info("[kwin-screencast] bound zkde_screencast_unstable_v1 v%u", bind_version);
 	} else if (strcmp(interface, kde_output_order_v1_interface.name) == 0) {
 		self->output_order = static_cast<struct kde_output_order_v1 *>(
@@ -364,8 +363,8 @@ std::optional<KwinScreencast::StreamRequest> KwinScreencast::start_stream(const 
 		.serial = Impl::stream_serial,
 	};
 
-	impl_->stream = zkde_screencast_unstable_v1_stream_output(
-		impl_->screencast_manager, chosen, protocol_from_cursor_mode(cursor));
+	impl_->stream = zkde_screencast_unstable_v1_stream_output(impl_->screencast_manager, chosen,
+								  protocol_from_cursor_mode(cursor));
 	zkde_screencast_stream_unstable_v1_add_listener(impl_->stream, &stream_listener, impl_.get());
 
 	// Wait synchronously for created/failed/closed.
@@ -378,8 +377,8 @@ std::optional<KwinScreencast::StreamRequest> KwinScreencast::start_stream(const 
 		pfd.fd = wl_display_get_fd(impl_->display);
 		pfd.events = POLLIN;
 
-		const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline -
-											     std::chrono::steady_clock::now());
+		const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+			deadline - std::chrono::steady_clock::now());
 		if (remaining.count() <= 0)
 			break;
 		if (poll(&pfd, 1, (int)remaining.count()) > 0 && (pfd.revents & POLLIN)) {
@@ -418,7 +417,9 @@ bool KwinScreencast::pump_events(std::string *error)
 		return false;
 	}
 
-	const auto terminated = [&]() -> bool { return impl_->saw_closed || impl_->saw_failed; };
+	const auto terminated = [&]() -> bool {
+		return impl_->saw_closed || impl_->saw_failed;
+	};
 
 	if (terminated()) {
 		if (error)

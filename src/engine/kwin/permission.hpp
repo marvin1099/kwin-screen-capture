@@ -68,8 +68,8 @@ public:
 	static Status ensure();
 
 private:
-	static bool initialized_;              ///< ensure() ran at least once.
-	static Status cached_status_;          ///< Cached result of ensure().
+	static bool initialized_;     ///< ensure() ran at least once.
+	static Status cached_status_; ///< Cached result of ensure().
 
 	static std::filesystem::path home_directory();
 	static std::filesystem::path user_applications_dir();

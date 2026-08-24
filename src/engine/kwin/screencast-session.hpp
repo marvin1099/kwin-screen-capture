@@ -72,7 +72,7 @@ public:
 	 * @brief Result of a successful start_stream().
 	 */
 	struct StreamRequest {
-		uint32_t node_id = 0;      ///< PipeWire node id streaming this output.
+		uint32_t node_id = 0;       ///< PipeWire node id streaming this output.
 		uint64_t object_serial = 0; ///< Stable serial (protocol v6+); 0 when absent.
 		OutputInfo output;
 	};

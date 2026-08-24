@@ -215,8 +215,8 @@ void PipeWireConsumer::Impl::param_changed(void *data, uint32_t id, const struct
 		return;
 
 	uint32_t media_type = 0, media_subtype = 0;
-	if (spa_format_parse(param, &media_type, &media_subtype) < 0 ||
-	    media_type != SPA_MEDIA_TYPE_video || media_subtype != SPA_MEDIA_SUBTYPE_raw) {
+	if (spa_format_parse(param, &media_type, &media_subtype) < 0 || media_type != SPA_MEDIA_TYPE_video ||
+	    media_subtype != SPA_MEDIA_SUBTYPE_raw) {
 		log_error("[pipewire] negotiated non-video format");
 		self->report_error("non-video format negotiated");
 		return;
@@ -244,8 +244,8 @@ void PipeWireConsumer::Impl::param_changed(void *data, uint32_t id, const struct
 	self->width = info.size.width;
 	self->height = info.size.height;
 	self->format = *negotiated;
-	log_info("[pipewire] format %s, %ux%u, framerate %d/%d", format_name(self->format), self->width,
-		 self->height, info.framerate.num, info.framerate.denom);
+	log_info("[pipewire] format %s, %ux%u, framerate %d/%d", format_name(self->format), self->width, self->height,
+		 info.framerate.num, info.framerate.denom);
 
 	// Accept SHM buffers only: DMA-BUF consumption would require EGL import
 	// plumbing, and restricting data types forces memfd allocation.
@@ -254,12 +254,11 @@ void PipeWireConsumer::Impl::param_changed(void *data, uint32_t id, const struct
 	std::array<uint8_t, kPodBufferSize> pod_buffer;
 	struct spa_pod_builder builder = SPA_POD_BUILDER_INIT(pod_buffer.data(), pod_buffer.size());
 	const struct spa_pod *params[2];
-	params[0] = static_cast<const struct spa_pod *>(spa_pod_builder_add_object(
-		&builder, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
-		SPA_PARAM_BUFFERS_dataType, SPA_POD_Int(buffer_types)));
+	params[0] = static_cast<const struct spa_pod *>(
+		spa_pod_builder_add_object(&builder, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
+					   SPA_PARAM_BUFFERS_dataType, SPA_POD_Int(buffer_types)));
 	params[1] = static_cast<const struct spa_pod *>(spa_pod_builder_add_object(
-		&builder, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
-		SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Header),
+		&builder, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta, SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Header),
 		SPA_PARAM_META_size, SPA_POD_Int(sizeof(struct spa_meta_header))));
 	pw_stream_update_params(self->stream, params, 2);
 }
@@ -400,12 +399,11 @@ bool PipeWireConsumer::start(uint32_t node_id, uint64_t object_serial, const Ext
 		struct spa_pod_builder builder = SPA_POD_BUILDER_INIT(pod_buffer.data(), pod_buffer.size());
 		const struct spa_pod *params[1];
 		params[0] = static_cast<const struct spa_pod *>(spa_pod_builder_add_object(
-			&builder, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
-			SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
-			SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+			&builder, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat, SPA_FORMAT_mediaType,
+			SPA_POD_Id(SPA_MEDIA_TYPE_video), SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
 			SPA_FORMAT_VIDEO_format,
-			SPA_POD_CHOICE_ENUM_Id(4, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRx,
-					       SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_RGBA),
+			SPA_POD_CHOICE_ENUM_Id(4, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA,
+					       SPA_VIDEO_FORMAT_RGBA),
 			SPA_FORMAT_VIDEO_framerate,
 			SPA_POD_CHOICE_RANGE_Fraction(SPA_FRACTION(0, 1), SPA_FRACTION(0, 1),
 						      SPA_FRACTION(INT32_MAX, 1))));
@@ -442,8 +440,7 @@ bool PipeWireConsumer::start(uint32_t node_id, uint64_t object_serial, const Ext
 	if (!ok)
 		return fail(reason);
 
-	log_info("[pipewire] consumer started for node %u (serial %llu)", node_id,
-		 (unsigned long long)object_serial);
+	log_info("[pipewire] consumer started for node %u (serial %llu)", node_id, (unsigned long long)object_serial);
 	return true;
 }
 

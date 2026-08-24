@@ -102,10 +102,13 @@ bool CaptureSession::start(const CaptureSettings &settings, FrameCallback on_fra
 
 	ExternalEventSource wayland_events;
 	wayland_events.fd = wayland_->monitor_fd();
-	wayland_events.dispatch = [this](std::string *error) { return wayland_->pump_events(error); };
+	wayland_events.dispatch = [this](std::string *error) {
+		return wayland_->pump_events(error);
+	};
 
-	if (!consumer_.start(request->node_id, request->object_serial, wayland_events, std::move(on_frame),
-			     [this](const std::string &message) { forward_error(message); }, error_out)) {
+	if (!consumer_.start(
+		    request->node_id, request->object_serial, wayland_events, std::move(on_frame),
+		    [this](const std::string &message) { forward_error(message); }, error_out)) {
 		stop();
 		return false;
 	}

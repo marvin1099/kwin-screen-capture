@@ -60,10 +60,7 @@ public:
 	using ErrorCallback = std::function<void(const std::string &)>;
 
 	CaptureSession() = default;
-	~CaptureSession()
-	{
-		stop();
-	}
+	~CaptureSession() { stop(); }
 
 	CaptureSession(const CaptureSession &) = delete;
 	CaptureSession &operator=(const CaptureSession &) = delete;

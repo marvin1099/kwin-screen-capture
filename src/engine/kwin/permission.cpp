@@ -151,17 +151,15 @@ void KwinPermission::prune_stale_entries(const std::filesystem::path &dir, const
 			continue;
 
 		const auto exec = desktop_file_exec(entry.path());
-		if ((exec.has_value() && *exec == exec_path) ||
-		    (exec.has_value() && std::filesystem::exists(*exec)))
+		if ((exec.has_value() && *exec == exec_path) || (exec.has_value() && std::filesystem::exists(*exec)))
 			continue; // Ours, or another binary that is still alive.
 
 		std::error_code remove_ec;
 		if (std::filesystem::remove(entry.path(), remove_ec))
-			log_info("[kwin-permission] removed stale temporary entry %s",
-				entry.path().c_str());
+			log_info("[kwin-permission] removed stale temporary entry %s", entry.path().c_str());
 		else
 			log_warning("[kwin-permission] failed to remove stale temporary entry %s",
-				entry.path().c_str());
+				    entry.path().c_str());
 	}
 }
 
@@ -224,8 +222,7 @@ KwinPermission::Status KwinPermission::ensure()
 	std::error_code ec;
 	std::filesystem::create_directories(user_dir, ec);
 	if (ec && !std::filesystem::is_directory(user_dir)) {
-		log_error("[kwin-permission] cannot create %s: %s", user_dir.c_str(),
-			ec.message().c_str());
+		log_error("[kwin-permission] cannot create %s: %s", user_dir.c_str(), ec.message().c_str());
 		return cached_status_;
 	}
 
@@ -249,7 +246,7 @@ KwinPermission::Status KwinPermission::ensure()
 		return cached_status_;
 
 	log_info("[kwin-permission] waiting %d s for KWin to pick up the new entry",
-		(int)kCompositorPickupDelay.count());
+		 (int)kCompositorPickupDelay.count());
 	std::this_thread::sleep_for(kCompositorPickupDelay);
 
 	cached_status_ = Status::CreatedTempEntry;

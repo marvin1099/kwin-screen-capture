@@ -89,11 +89,11 @@ struct KwinSource {
 
 	std::mutex lock;
 	CaptureSettings settings;
-	bool active = false;        ///< Between activate()/deactivate().
-	uint64_t generation = 0;    ///< Invalidates superseded start attempts.
+	bool active = false;     ///< Between activate()/deactivate().
+	uint64_t generation = 0; ///< Invalidates superseded start attempts.
 	std::unique_ptr<CaptureSession> session;
 	std::thread worker;
-	bool session_dead = false;  ///< Engine reported fatal; drop at next tick.
+	bool session_dead = false; ///< Engine reported fatal; drop at next tick.
 	std::string last_error;
 	uint64_t retry_at_ns = 0;
 
@@ -114,8 +114,7 @@ void deliver_frame(KwinSource *self, const VideoFrameView &view)
 	} else {
 		// Pack tightly using the compositor-provided source stride.
 		for (uint32_t y = 0; y < view.height; y++)
-			memcpy(self->buffer.data() + y * bytes_per_row, view.data + y * view.stride,
-			       bytes_per_row);
+			memcpy(self->buffer.data() + y * bytes_per_row, view.data + y * view.stride, bytes_per_row);
 	}
 
 	struct obs_source_frame &frame = self->frame;
@@ -140,8 +139,7 @@ void run_attempt(KwinSource *self, uint64_t generation, const CaptureSettings &a
 	std::string error;
 
 	const bool ok = session->start(
-		attempt_settings,
-		[self](const VideoFrameView &view) { deliver_frame(self, view); },
+		attempt_settings, [self](const VideoFrameView &view) { deliver_frame(self, view); },
 		[self](const std::string &message) {
 			// Fatal errors surface on engine threads where tearing
 			// down would self-deadlock. Record the failure; the
@@ -182,9 +180,8 @@ void spawn_attempt(KwinSource *self)
 	const uint64_t generation = self->generation;
 	const CaptureSettings attempt_settings = self->settings;
 
-	self->worker = std::thread([self, generation, attempt_settings]() {
-		run_attempt(self, generation, attempt_settings);
-	});
+	self->worker = std::thread(
+		[self, generation, attempt_settings]() { run_attempt(self, generation, attempt_settings); });
 }
 
 // ---------------------------------------------------------------------------
@@ -296,8 +293,9 @@ obs_properties_t *get_properties(void *)
 
 	// Returning true makes the frontend rebuild this dialog via
 	// get_properties(), which re-probes the output list above.
-	obs_properties_add_button2(props, "refresh", obs_module_text("Refresh.Button"),
-				   [](obs_properties_t *, obs_property_t *, void *) { return true; }, nullptr);
+	obs_properties_add_button2(
+		props, "refresh", obs_module_text("Refresh.Button"),
+		[](obs_properties_t *, obs_property_t *, void *) { return true; }, nullptr);
 
 	obs_property_t *cursor = obs_properties_add_list(props, "cursor_mode", obs_module_text("Cursor.Mode"),
 							 OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);

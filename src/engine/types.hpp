@@ -64,7 +64,7 @@ enum class VideoPixelFormat {
  */
 struct VideoFrameView {
 	const uint8_t *data = nullptr;
-	uint32_t stride = 0;       ///< Bytes per row; may exceed width*bytes-per-px.
+	uint32_t stride = 0; ///< Bytes per row; may exceed width*bytes-per-px.
 	uint32_t width = 0;
 	uint32_t height = 0;
 	VideoPixelFormat format = VideoPixelFormat::BGRX;
