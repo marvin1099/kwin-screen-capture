@@ -135,7 +135,36 @@ std::optional<std::string> KwinPermission::desktop_file_exec(const std::filesyst
 bool KwinPermission::find_matching_exec(const std::filesystem::path &file, const std::string &exec_path)
 {
 	auto exec = desktop_file_exec(file);
-	return exec.has_value() && *exec == exec_path;
+	if (!exec.has_value())
+		return false;
+	if (*exec == exec_path)
+		return true;
+
+	// Desktop files commonly use bare command names ("Exec=obs"); KWin
+	// resolves those through PATH before comparing, so the plugin must
+	// too - otherwise the very file that would shadow us goes unnoticed.
+	if (exec->find('/') == std::string::npos) {
+		const char *path_env = getenv("PATH");
+		if (!path_env)
+			return false;
+		std::string_view dirs(path_env);
+		size_t start = 0;
+		while (start <= dirs.size()) {
+			size_t sep = dirs.find(':', start);
+			if (sep == std::string::npos)
+				sep = dirs.size();
+			if (sep > start) {
+				std::filesystem::path candidate =
+					std::filesystem::path(std::string(dirs.substr(start, sep - start))) / *exec;
+				std::error_code ec;
+				auto canonical = std::filesystem::canonical(candidate, ec);
+				if (!ec && canonical.string() == exec_path)
+					return true;
+			}
+			start = sep + 1;
+		}
+	}
+	return false;
 }
 
 namespace {
@@ -157,38 +186,97 @@ bool grants_screencast(const std::filesystem::path &file)
 }
 
 /**
- * Copy @p source to @p target, requesting the KWin screencast interface.
+ * Write @p content to @p target atomically: staged through a temporary
+ * file in the same directory, then renamed over the destination. rename()
+ * neither follows a symlink planted at @p target nor exposes partially
+ * written content to KWin's cache scanners.
+ */
+bool atomic_write(const std::filesystem::path &target, const std::string &content)
+{
+	const std::filesystem::path temporary = target.parent_path() / ("." + target.filename().string() + ".tmp-" +
+									std::to_string(static_cast<long>(getpid())));
+
+	{
+		std::ofstream out(temporary, std::ios_base::binary | std::ios_base::trunc);
+		if (!out.is_open())
+			return false;
+		out.write(content.data(), static_cast<std::streamsize>(content.size()));
+		out.flush();
+		if (!out.good()) {
+			out.close();
+			std::error_code remove_ec;
+			std::filesystem::remove(temporary, remove_ec);
+			return false;
+		}
+	}
+
+	std::error_code rename_ec;
+	std::filesystem::rename(temporary, target, rename_ec);
+	if (rename_ec) {
+		std::error_code remove_ec;
+		std::filesystem::remove(temporary, remove_ec);
+		return false;
+	}
+	return true;
+}
+
+/**
+ * Copy @p source's content, requesting the KWin screencast interface.
  *
  * Existing keys are kept verbatim; only the interface key is replaced or
- * inserted into the leading [Desktop Entry] section.
+ * inserted - always inside the leading [Desktop Entry] section, never in
+ * a later one.
+ *
+ * The Exec line is rewritten to the exact absolute executable path: KWin
+ * compares Exec literally against the connecting client's resolved binary
+ * path, so bare names such as "obs" never match anything and the grant
+ * would silently fail.
  */
-bool write_interface_override(const std::filesystem::path &source, const std::filesystem::path &target)
+bool write_interface_override(const std::filesystem::path &source, const std::filesystem::path &target,
+			      const std::string &exec_path)
 {
 	std::ifstream in(source);
 	if (!in.is_open())
 		return false;
-	std::ofstream out(target);
-	if (!out.is_open())
-		return false;
 
 	constexpr const char kKey[] = "X-KDE-Wayland-Interfaces=";
 	constexpr const char kValue[] = "X-KDE-Wayland-Interfaces=zkde_screencast_unstable_v1\n";
+
+	std::string content;
 	bool inserted = false;
 	bool in_first_section = true;
 	std::string line;
 	while (std::getline(in, line)) {
-		if (!line.empty() && line.front() == '[' && line != "[Desktop Entry]")
+		const bool section_header = !line.empty() && line.front() == '[';
+		if (section_header && line != "[Desktop Entry]")
 			in_first_section = false;
+
+		if (in_first_section && line.compare(0, 5, "Exec=") == 0) {
+			content += "Exec=";
+			content += exec_path;
+			content += '\n';
+			continue;
+		}
+
+		// Before the first key of any following section: the
+		// insertion point for the interface grant when the first
+		// section did not declare one yet.
+		if (!inserted && !in_first_section && !content.empty()) {
+			content += kValue;
+			inserted = true;
+		}
+
 		if (in_first_section && line.compare(0, sizeof(kKey) - 1, kKey) == 0) {
-			out << kValue;
+			content += kValue;
 			inserted = true;
 			continue;
 		}
-		out << line << '\n';
+		content += line;
+		content += '\n';
 	}
 	if (!inserted)
-		out << kValue;
-	return true;
+		content += kValue; // Single-section file: appending ends up inside it.
+	return atomic_write(target, content);
 }
 
 } // namespace
@@ -235,7 +323,10 @@ KwinPermission::Status KwinPermission::ensure()
 
 	// Keep a previously created entry for this exact executable.
 	bool have_own_entry = false;
-	for (const auto &entry : std::filesystem::directory_iterator(user_dir)) {
+	std::error_code iter_ec;
+	for (const auto &entry : std::filesystem::directory_iterator(user_dir, iter_ec)) {
+		if (iter_ec)
+			break;
 		if (entry.path().filename().string().starts_with(kEntryPrefix) &&
 		    find_matching_exec(entry.path(), exec_path)) {
 			have_own_entry = true;
@@ -249,8 +340,10 @@ KwinPermission::Status KwinPermission::ensure()
 	 * an unrelated system entry for the same executable (e.g.
 	 * com.obsproject.Studio.desktop) can outrank a temporary entry of
 	 * ours depending on cache order. Overriding that exact file id in
-	 * the user directory wins deterministically over any system copy,
-	 * and we drop our now-redundant temporary ones for this executable.
+	 * the user directory wins deterministically over any system copy.
+	 * Temporary entries of ours are kept as a fallback: KWin only
+	 * matches literal absolute Exec paths, so both files together cover
+	 * matcher quirks across Plasma versions.
 	 */
 	for (const auto &base : system_data_dirs()) {
 		const std::filesystem::path applications = base / "applications";
@@ -262,22 +355,15 @@ KwinPermission::Status KwinPermission::ensure()
 				continue;
 
 			const std::filesystem::path target = user_dir / candidate.path().filename();
-			bool usable = std::filesystem::exists(target) && grants_screencast(target);
+			const bool existed = std::filesystem::exists(target);
+			bool usable = existed && grants_screencast(target) && find_matching_exec(target, exec_path);
 			if (!usable) {
-				usable = write_interface_override(candidate.path(), target) &&
-					 grants_screencast(target);
+				usable = write_interface_override(candidate.path(), target, exec_path) &&
+					 grants_screencast(target) && find_matching_exec(target, exec_path);
 			}
 			if (usable) {
-				// Remove superseded temporary entries of ours.
-				for (const auto &entry : std::filesystem::directory_iterator(user_dir)) {
-					if (!entry.path().filename().string().starts_with(kEntryPrefix))
-						continue;
-					if (find_matching_exec(entry.path(), exec_path))
-						std::filesystem::remove(entry.path(), ec);
-				}
-				log_info("[kwin-permission] using %s", std::filesystem::exists(target)
-									       ? "existing user override"
-									       : "created user override");
+				log_info("[kwin-permission] %s user override %s", existed ? "updated" : "created",
+					 target.c_str());
 				cached_status_ = Status::Granted;
 				return cached_status_;
 			}
@@ -286,6 +372,7 @@ KwinPermission::Status KwinPermission::ensure()
 	}
 
 	if (have_own_entry) {
+		log_info("[kwin-permission] reusing existing entry for this executable");
 		cached_status_ = Status::Granted;
 		return cached_status_;
 	}
@@ -332,19 +419,19 @@ bool KwinPermission::create_temporary_entry(const std::filesystem::path &dir, co
 	const auto stamp = std::chrono::system_clock::now().time_since_epoch().count();
 	const std::filesystem::path file = dir / (prefix + std::to_string(stamp) + ".desktop");
 
-	std::ofstream stream(file);
-	if (!stream.is_open()) {
-		log_warning("[kwin-permission] could not open %s for writing", file.c_str());
+	const std::string content = std::string("[Desktop Entry]\n") + "Exec=" + exec_path +
+				    "\nX-KDE-Wayland-Interfaces=zkde_screencast_unstable_v1\n"
+				    "Type=Application\n"
+				    "Name=" +
+				    PLUGIN_FQDN +
+				    "-kwin-wayland-permission\n"
+				    "Comment=Temporary KWin screencast permission entry created by "
+				    "obs-kwin-capture\n"
+				    "NoDisplay=true\n";
+	if (!atomic_write(file, content)) {
+		log_warning("[kwin-permission] could not write %s", file.c_str());
 		return false;
 	}
-
-	stream << "[Desktop Entry]\n"
-	       << "Exec=" << exec_path << '\n'
-	       << "X-KDE-Wayland-Interfaces=zkde_screencast_unstable_v1\n"
-	       << "Type=Application\n"
-	       << "Name=" << PLUGIN_FQDN << "-kwin-wayland-permission\n"
-	       << "Comment=Temporary KWin screencast permission entry created by obs-kwin-capture\n"
-	       << "NoDisplay=true\n";
 
 	log_info("[kwin-permission] created temporary KWin permission entry %s", file.c_str());
 	return true;
