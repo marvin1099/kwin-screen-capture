@@ -67,6 +67,8 @@ int g_socket = -1;
 /// Send one packet; returns false on dead connection.
 bool send_message(ipc::MessageType type, const void *payload, size_t size, const int *fds, uint32_t fd_count)
 {
+	if (size > ipc::kMaxMessageSize || fd_count > 4)
+		return false;
 	ipc::MessageHeader header;
 	header.type = static_cast<uint32_t>(type);
 	header.size = static_cast<uint32_t>(size);
@@ -99,7 +101,7 @@ bool send_message(ipc::MessageType type, const void *payload, size_t size, const
 void send_error(const char *text)
 {
 	ipc::ErrorPayload notice;
-	notice.message_length = static_cast<uint16_t>(strlen(text));
+	notice.message_length = static_cast<uint16_t>(std::min(strlen(text), size_t{UINT16_MAX}));
 	std::vector<uint8_t> body(sizeof(notice) + notice.message_length);
 	memcpy(body.data(), &notice, sizeof(notice));
 	memcpy(body.data() + sizeof(notice), text, notice.message_length);
@@ -400,26 +402,14 @@ bool run_capture(const std::vector<uint8_t> &payload, CaptureRun &run)
 		settings, [&run](const VideoFrameView &view) { forward_frame(run, view); },
 		[&run](const std::string &message) {
 			log_warning("[ipc] capture error in helper: %s", message.c_str());
-			ipc::ErrorPayload notice;
-			const char *text = message.c_str();
-			notice.message_length = static_cast<uint16_t>(strlen(text));
-			std::vector<uint8_t> body(sizeof(notice) + notice.message_length);
-			memcpy(body.data(), &notice, sizeof(notice));
-			memcpy(body.data() + sizeof(notice), text, notice.message_length);
-			send_message(ipc::MessageType::Error, body.data(), body.size(), nullptr, 0);
+			send_error(message.c_str());
 			run.stop_requested = true;
 			run.failed = true;
 		},
 		&error);
 
 	if (!ok) {
-		const char *text = error.empty() ? "capture could not be started" : error.c_str();
-		ipc::ErrorPayload notice;
-		notice.message_length = static_cast<uint16_t>(strlen(text));
-		std::vector<uint8_t> body(sizeof(notice) + notice.message_length);
-		memcpy(body.data(), &notice, sizeof(notice));
-		memcpy(body.data() + sizeof(notice), text, notice.message_length);
-		send_message(ipc::MessageType::Error, body.data(), body.size(), nullptr, 0);
+		send_error(error.empty() ? "capture could not be started" : error.c_str());
 		return false;
 	}
 

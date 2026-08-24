@@ -31,12 +31,12 @@
  * packets.
  *
  * Conversation:
- *   client -> HELLO
- *   helper -> WELCOME
+ *   helper -> WELCOME          (sent immediately after exec)
  *   client -> START            (capture parameters incl. GPU modifier lists)
  *   helper -> FORMAT           (negotiated stream description)
  *   helper -> SHM_POOL         (memfd ring, only when transport is shared memory)
  *   helper -> FRAME ...        (one per delivered frame; dmabuf frames carry fds)
+ *   client -> ACK              (once per frame, after its pixels are consumed)
  *   either -> ERROR / STOP / SHUTDOWN
  *
  * A fresh START may follow an ERROR or STOP to run another capture in the
@@ -52,11 +52,10 @@ constexpr uint32_t kProtocolMagic = 0x4f42534b; // "OBSK"
 constexpr uint32_t kProtocolVersion = 2;
 
 /// Upper bound for one framed message payload, strings included.
-constexpr size_t kMaxMessageSize = 4096;
+constexpr size_t kMaxMessageSize = 65536;
 
 enum class MessageType : uint32_t {
 	// Client -> helper.
-	Hello = 1,
 	Start = 2,
 	Stop = 3,
 	Shutdown = 4,

@@ -153,14 +153,22 @@ bool recv_message(int socket_fd, ReceivedMessage &out, bool use_timeout, uint32_
 	if (out.header.size > 0)
 		memcpy(out.payload.data(), buffer + sizeof(MessageHeader), out.header.size);
 
-	// Collect ancillary descriptors.
+	// Collect ancillary descriptors; anything beyond our fixed capacity
+	// is closed immediately - the kernel duplicated them into our table
+	// on receive, so ignoring them would leak.
 	for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&message); cmsg; cmsg = CMSG_NXTHDR(&message, cmsg)) {
 		if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS)
 			continue;
 		const uint8_t *data = reinterpret_cast<const uint8_t *>(CMSG_DATA(cmsg));
 		const size_t count = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-		for (size_t i = 0; i < count && out.fd_count < 4; ++i)
-			memcpy(&out.fds[out.fd_count++], data + i * sizeof(int), sizeof(int));
+		for (size_t i = 0; i < count; ++i) {
+			int fd = -1;
+			memcpy(&fd, data + i * sizeof(int), sizeof(int));
+			if (out.fd_count < 4)
+				out.fds[out.fd_count++] = fd;
+			else if (fd >= 0)
+				close(fd);
+		}
 	}
 
 	return true;
@@ -178,17 +186,20 @@ struct HelperClient::Impl {
 	bool error_reported = false;
 	bool running = false;
 
-	// Shared memory ring for CPU frames, mapped read-only.
-	int shm_memfd = -1;
-	void *shm_map = nullptr;
-	size_t shm_map_size = 0;
-	uint32_t shm_slot_count = 0;
-	uint32_t shm_slot_size = 0;
-	uint32_t shm_stride = 0;
+	// Shared memory ring for CPU frames. Owned through a shared pointer
+	// behind an atomic: the reader keeps its copy alive across frame
+	// dispatch, so stop() can drop the client's reference without ever
+	// unmapping memory a detached reader may still touch.
+	std::atomic<std::shared_ptr<const ShmMapping>> shm;
 
 	bool send_message(MessageType type, const void *payload, size_t size, const int *fds, uint32_t fd_count,
 			  std::string *error_out)
 	{
+		if (size > kMaxMessageSize || fd_count > 4) {
+			if (error_out)
+				*error_out = "message exceeds protocol limits";
+			return false;
+		}
 		MessageHeader header;
 		header.type = static_cast<uint32_t>(type);
 		header.size = static_cast<uint32_t>(size);
