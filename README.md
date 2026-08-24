@@ -109,17 +109,16 @@ KWin only offers `zkde_screencast_unstable_v1` to applications that present a
 `.desktop` entry declaring the interface, whose `Exec=` matches the connecting
 binary. The plugin handles this automatically:
 
-1. If a matching system-wide entry exists (`$XDG_DATA_DIRS/applications`),
-   the plugin writes a user-level override of it under
-   `$XDG_DATA_HOME/applications/` adding the required interface (system
-   files are never modified; KWin prefers user overrides). This also
-   defeats shadowing: after a cache rebuild KWin may otherwise pick the
-   system entry - which lacks the declaration - and deny everything.
-2. Otherwise a temporary entry is created under
+1. If a matching system-wide entry for the plugin exists
+   (`org.codeberg.marvin1099.obskwin.desktop`, shipped by distributions
+   packaging it), it is used as-is.
+2. Otherwise the plugin maintains its own dedicated entry file under
    `$XDG_DATA_HOME/applications/` pointing at the running OBS binary.
-   The very first capture after this may be delayed ~3 seconds while
-   KWin picks up the new file; stale entries from removed binaries are
-   pruned automatically.
+   Existing `.desktop` files - of OBS or any other application - are never
+   modified or shadowed, so user and administrator customizations stay
+   intact. The very first capture after a fresh entry may be delayed ~3
+   seconds while KWin picks up the new file; stale entries from removed
+   binaries are pruned automatically.
 
 To disable these checks completely (not recommended):
 

@@ -220,65 +220,6 @@ bool atomic_write(const std::filesystem::path &target, const std::string &conten
 	return true;
 }
 
-/**
- * Copy @p source's content, requesting the KWin screencast interface.
- *
- * Existing keys are kept verbatim; only the interface key is replaced or
- * inserted - always inside the leading [Desktop Entry] section, never in
- * a later one.
- *
- * The Exec line is rewritten to the exact absolute executable path: KWin
- * compares Exec literally against the connecting client's resolved binary
- * path, so bare names such as "obs" never match anything and the grant
- * would silently fail.
- */
-bool write_interface_override(const std::filesystem::path &source, const std::filesystem::path &target,
-			      const std::string &exec_path)
-{
-	std::ifstream in(source);
-	if (!in.is_open())
-		return false;
-
-	constexpr const char kKey[] = "X-KDE-Wayland-Interfaces=";
-	constexpr const char kValue[] = "X-KDE-Wayland-Interfaces=zkde_screencast_unstable_v1\n";
-
-	std::string content;
-	bool inserted = false;
-	bool in_first_section = true;
-	std::string line;
-	while (std::getline(in, line)) {
-		const bool section_header = !line.empty() && line.front() == '[';
-		if (section_header && line != "[Desktop Entry]")
-			in_first_section = false;
-
-		if (in_first_section && line.compare(0, 5, "Exec=") == 0) {
-			content += "Exec=";
-			content += exec_path;
-			content += '\n';
-			continue;
-		}
-
-		// Before the first key of any following section: the
-		// insertion point for the interface grant when the first
-		// section did not declare one yet.
-		if (!inserted && !in_first_section && !content.empty()) {
-			content += kValue;
-			inserted = true;
-		}
-
-		if (in_first_section && line.compare(0, sizeof(kKey) - 1, kKey) == 0) {
-			content += kValue;
-			inserted = true;
-			continue;
-		}
-		content += line;
-		content += '\n';
-	}
-	if (!inserted)
-		content += kValue; // Single-section file: appending ends up inside it.
-	return atomic_write(target, content);
-}
-
 } // namespace
 
 KwinPermission::Status KwinPermission::ensure()
@@ -300,7 +241,7 @@ KwinPermission::Status KwinPermission::ensure()
 	// System-wide entries are usually shipped alongside a packaged plugin.
 	for (const auto &base : system_data_dirs()) {
 		std::filesystem::path candidate = base / "applications" / system_entry_name;
-		if (find_matching_exec(candidate, exec_path)) {
+		if (find_matching_exec(candidate, exec_path) && grants_screencast(candidate)) {
 			log_info("[kwin-permission] using system entry %s", candidate.c_str());
 			cached_status_ = Status::Granted;
 			return cached_status_;
@@ -321,53 +262,25 @@ KwinPermission::Status KwinPermission::ensure()
 
 	prune_stale_entries(user_dir, kEntryPrefix, exec_path);
 
-	// Keep a previously created entry for this exact executable.
+	/**
+	 * Maintain our own dedicated entry file for this executable. KWin
+	 * matches desktop entries by literal absolute Exec path and grants
+	 * the screencast interface when ANY matching entry declares it, so
+	 * a separate file works without ever touching existing .desktop
+	 * files: overriding com.obsproject.Studio.desktop (or any other
+	 * application's entry) could clobber user or administrator
+	 * customizations and would freeze upstream changes behind a stale
+	 * user-dir copy.
+	 */
 	bool have_own_entry = false;
 	std::error_code iter_ec;
 	for (const auto &entry : std::filesystem::directory_iterator(user_dir, iter_ec)) {
 		if (iter_ec)
 			break;
 		if (entry.path().filename().string().starts_with(kEntryPrefix) &&
-		    find_matching_exec(entry.path(), exec_path)) {
+		    find_matching_exec(entry.path(), exec_path) && grants_screencast(entry.path())) {
 			have_own_entry = true;
 			break;
-		}
-	}
-
-	/**
-	 * Prefer extending the application's own desktop file. KWin resolves
-	 * permissions by Exec match and keeps the first service it finds, so
-	 * an unrelated system entry for the same executable (e.g.
-	 * com.obsproject.Studio.desktop) can outrank a temporary entry of
-	 * ours depending on cache order. Overriding that exact file id in
-	 * the user directory wins deterministically over any system copy.
-	 * Temporary entries of ours are kept as a fallback: KWin only
-	 * matches literal absolute Exec paths, so both files together cover
-	 * matcher quirks across Plasma versions.
-	 */
-	for (const auto &base : system_data_dirs()) {
-		const std::filesystem::path applications = base / "applications";
-		std::error_code scan_ec;
-		for (const auto &candidate : std::filesystem::directory_iterator(applications, scan_ec)) {
-			if (scan_ec)
-				break;
-			if (!find_matching_exec(candidate.path(), exec_path))
-				continue;
-
-			const std::filesystem::path target = user_dir / candidate.path().filename();
-			const bool existed = std::filesystem::exists(target);
-			bool usable = existed && grants_screencast(target) && find_matching_exec(target, exec_path);
-			if (!usable) {
-				usable = write_interface_override(candidate.path(), target, exec_path) &&
-					 grants_screencast(target) && find_matching_exec(target, exec_path);
-			}
-			if (usable) {
-				log_info("[kwin-permission] %s user override %s", existed ? "updated" : "created",
-					 target.c_str());
-				cached_status_ = Status::Granted;
-				return cached_status_;
-			}
-			log_warning("[kwin-permission] failed to write %s", target.c_str());
 		}
 	}
 
