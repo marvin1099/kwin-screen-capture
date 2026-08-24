@@ -93,6 +93,45 @@ struct ReceivedMessage {
 	}
 };
 
+/// Shared-memory ring holding CPU frames staged by the helper.
+struct ShmMapping {
+	int memfd = -1;
+	void *map = nullptr;
+	size_t map_size = 0;
+	uint32_t slot_count = 0;
+	uint32_t slot_size = 0;
+	uint32_t stride = 0;
+
+	~ShmMapping()
+	{
+		if (map)
+			munmap(map, map_size);
+		if (memfd >= 0)
+			::close(memfd);
+	}
+};
+
+/**
+ * Translate a DRM fourcc into our pixel enum; nullopt for anything the
+ * protocol does not define.
+ */
+std::optional<VideoPixelFormat> map_drm_format(uint32_t fourcc)
+{
+	switch (fourcc) {
+	case kDrmFormatXrgb8888:
+		return VideoPixelFormat::BGRX;
+	case kDrmFormatArgb8888:
+		return VideoPixelFormat::BGRA;
+	case kDrmFormatAbgr8888:
+		return VideoPixelFormat::RGBA;
+	case kDrmFormatXrgb2101010:
+		return VideoPixelFormat::XRGB210;
+	case kDrmFormatXbgr2101010:
+		return VideoPixelFormat::XBGR210;
+	}
+	return std::nullopt;
+}
+
 /// Blocking receive with optional timeout; false on EOF/error/timeout.
 bool recv_message(int socket_fd, ReceivedMessage &out, bool use_timeout, uint32_t timeout_ms, std::string *error_out)
 {
@@ -249,22 +288,6 @@ struct HelperClient::Impl {
 
 	std::mutex state_mutex;
 
-	void release_shm()
-	{
-		if (shm_map) {
-			munmap(shm_map, shm_map_size);
-			shm_map = nullptr;
-		}
-		shm_map_size = 0;
-		shm_slot_count = 0;
-		shm_slot_size = 0;
-		shm_stride = 0;
-		if (shm_memfd >= 0) {
-			::close(shm_memfd);
-			shm_memfd = -1;
-		}
-	}
-
 	/// Reader loop: forwards frames until the socket dies or stop() runs.
 	void read_loop();
 };
@@ -303,16 +326,15 @@ void HelperClient::Impl::read_loop()
 				// The DRM fourcc identifies the pixel layout;
 				// FramePayload stays compact by not repeating
 				// the enum sent in FORMAT.
-				if (view.drm_format == kDrmFormatXrgb8888)
-					view.format = VideoPixelFormat::BGRX;
-				else if (view.drm_format == kDrmFormatArgb8888)
-					view.format = VideoPixelFormat::BGRA;
-				else if (view.drm_format == kDrmFormatAbgr8888)
-					view.format = VideoPixelFormat::RGBA;
-				else if (view.drm_format == kDrmFormatXrgb2101010)
-					view.format = VideoPixelFormat::XRGB210;
-				else if (view.drm_format == kDrmFormatXbgr2101010)
-					view.format = VideoPixelFormat::XBGR210;
+				const auto mapped = map_drm_format(view.drm_format);
+				if (!mapped) {
+					log_warning("[ipc] helper sent an unknown dmabuf layout 0x%08x",
+						    view.drm_format);
+					received.close_fds();
+					report_error("helper sent an unknown pixel format");
+					return;
+				}
+				view.format = *mapped;
 
 				const uint32_t planes = std::min<uint32_t>(frame.plane_count, 4);
 				for (uint32_t p = 0; p < planes && p < received.fd_count; ++p) {
@@ -333,20 +355,19 @@ void HelperClient::Impl::read_loop()
 						::close(view.dmabuf_fds[p]);
 				}
 			} else {
-				if (!shm_map || frame.shm_slot >= shm_slot_count)
+				const auto mapping = shm.load();
+				if (!mapping || frame.shm_slot >= mapping->slot_count)
 					break;
-				view.format = VideoPixelFormat::BGRX;
-				if (view.drm_format == kDrmFormatArgb8888)
-					view.format = VideoPixelFormat::BGRA;
-				else if (view.drm_format == kDrmFormatAbgr8888)
-					view.format = VideoPixelFormat::RGBA;
-				else if (view.drm_format == kDrmFormatXrgb2101010)
-					view.format = VideoPixelFormat::XRGB210;
-				else if (view.drm_format == kDrmFormatXbgr2101010)
-					view.format = VideoPixelFormat::XBGR210;
+				const auto mapped = map_drm_format(view.drm_format);
+				if (!mapped) {
+					log_warning("[ipc] helper sent an unknown shm layout 0x%08x", view.drm_format);
+					report_error("helper sent an unknown pixel format");
+					return;
+				}
+				view.format = *mapped;
 				view.stride = frame.stride;
-				view.data = static_cast<uint8_t *>(shm_map) +
-					    static_cast<size_t>(frame.shm_slot) * shm_slot_size;
+				view.data = static_cast<uint8_t *>(mapping->map) +
+					    static_cast<size_t>(frame.shm_slot) * mapping->slot_size;
 				if (local)
 					local(view);
 			}
@@ -364,22 +385,23 @@ void HelperClient::Impl::read_loop()
 			ShmPoolPayload pool;
 			memcpy(&pool, received.payload.data(), sizeof(pool));
 
-			release_shm();
-			shm_memfd = received.fds[0];
+			auto mapping = std::make_shared<ShmMapping>();
+			mapping->memfd = received.fds[0];
 			received.fds[0] = -1;
 			received.close_fds();
 
-			shm_map_size = static_cast<size_t>(pool.slot_count) * pool.slot_size;
-			shm_map = mmap(nullptr, shm_map_size, PROT_READ, MAP_SHARED, shm_memfd, 0);
-			if (shm_map == MAP_FAILED) {
-				shm_map = nullptr;
+			mapping->map_size = static_cast<size_t>(pool.slot_count) * pool.slot_size;
+			mapping->map = mmap(nullptr, mapping->map_size, PROT_READ, MAP_SHARED, mapping->memfd, 0);
+			if (mapping->map == MAP_FAILED) {
 				log_warning("[ipc] failed to map shared memory ring");
-				release_shm();
 				break;
 			}
-			shm_slot_count = pool.slot_count;
-			shm_slot_size = pool.slot_size;
-			shm_stride = pool.stride;
+			mapping->slot_count = pool.slot_count;
+			mapping->slot_size = pool.slot_size;
+			mapping->stride = pool.stride;
+			// Swap in the new ring; any previous one is unmapped
+			// once the reader has finished with it.
+			shm.store(std::shared_ptr<const ShmMapping>(std::move(mapping)));
 			break;
 		}
 		case MessageType::Error: {
@@ -620,7 +642,10 @@ void HelperClient::stop()
 		impl_->child_pid = -1;
 	}
 
-	impl_->release_shm();
+	// Drop our reference to the shm ring; a detached reader keeps its
+	// own copy alive until it exits, so nothing it touches can dangle.
+	impl_->shm.store(nullptr);
+
 	if (impl_->socket_fd >= 0) {
 		close(impl_->socket_fd);
 		impl_->socket_fd = -1;

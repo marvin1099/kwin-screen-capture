@@ -331,15 +331,18 @@ void forward_frame(CaptureRun &run, const VideoFrameView &view)
 		uint32_t count = 0;
 		for (uint32_t p = 0; p < view.dmabuf_planes && p < 4; ++p) {
 			fds[p] = fcntl(view.dmabuf_fds[p], F_DUPFD_CLOEXEC, 3);
-			if (fds[p] >= 0) {
-				frame.dmabuf_strides[p] = view.dmabuf_strides[p];
-				frame.dmabuf_offsets[p] = view.dmabuf_offsets[p];
-				count = p + 1;
-			}
+			if (fds[p] < 0)
+				break;
+			frame.dmabuf_strides[p] = view.dmabuf_strides[p];
+			frame.dmabuf_offsets[p] = view.dmabuf_offsets[p];
+			count = p + 1;
 		}
 		frame.plane_count = static_cast<uint8_t>(count);
-		if (!send_message(ipc::MessageType::Frame, &frame, sizeof(frame), fds, count))
+		if (!send_message(ipc::MessageType::Frame, &frame, sizeof(frame), fds, count)) {
+			for (uint32_t p = 0; p < count; ++p)
+				close(fds[p]);
 			return;
+		}
 		for (uint32_t p = 0; p < count; ++p)
 			close(fds[p]);
 		wait_frame_ack(run);
