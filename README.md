@@ -105,7 +105,7 @@ Resulting layout:
 └── data/locale/en-US.ini
 ```
 
-Then restart OBS and add the source **"ZKDE Screencast Protocol"**.
+Then restart OBS and add the source **"KWin Screen Capture"**.
 
 ## Recording OBS itself (helper mode)
 
