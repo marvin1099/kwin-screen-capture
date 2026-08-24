@@ -105,14 +105,13 @@ add_custom_target(
   COMMENT "Generating Wayland protocol marshalling code")
 
 # ---------------------------------------------------------------------------
-# Plugin target
+# Capture engine
+#
+# Everything below the OBS integration layer, shared verbatim by the plugin
+# module and the helper executable. The engine never links libobs; host
+# services (logging) reach it through seams set at startup.
 # ---------------------------------------------------------------------------
-configure_file(src/plugin-support.c.in plugin-support.c @ONLY)
-
-set(PLUGIN_SOURCES
-    # module entry point and libobs boilerplate
-    src/plugin-main.c
-    "${CMAKE_CURRENT_BINARY_DIR}/plugin-support.c"
+set(ENGINE_SOURCES
     # engine: KWin Wayland interface permission management
     src/engine/kwin/permission.cpp
     # engine: direct KWin screencast over Wayland
@@ -121,31 +120,58 @@ set(PLUGIN_SOURCES
     src/engine/pipewire/consumer.cpp
     # engine: capture orchestration
     src/engine/capture-session.cpp
-    # OBS source integration
-    src/source/kwin-source.cpp
+    # engine: helper process transport (plugin side)
+    src/engine/ipc/helper-client.cpp
     # wayland protocol marshalling (generated)
     ${PROTOCOL_SOURCES})
 
-add_library(${PROJECT_NAME} MODULE ${PLUGIN_SOURCES})
-add_dependencies(${PROJECT_NAME} generate-wayland-protocols)
+add_library(obskwin_engine STATIC ${ENGINE_SOURCES})
+add_dependencies(obskwin_engine generate-wayland-protocols)
 
 target_include_directories(
-  ${PROJECT_NAME}
-  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/src/engine"
-          "${PROTOCOL_GENERATED_DIR}"
-  SYSTEM PRIVATE "${LIBOBS_MODULE_INCLUDE_DIR}")
+  obskwin_engine
+  PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/src/engine"
+         "${PROTOCOL_GENERATED_DIR}")
+target_compile_definitions(obskwin_engine PRIVATE PLUGIN_FQDN="${PROJECT_FQDN}")
+target_link_libraries(obskwin_engine PUBLIC PkgConfig::PIPEWIRE PkgConfig::WAYLAND_CLIENT)
+set_target_properties(obskwin_engine PROPERTIES C_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+
+# ---------------------------------------------------------------------------
+# Plugin target
+# ---------------------------------------------------------------------------
+configure_file(src/plugin-support.c.in plugin-support.c @ONLY)
+
+set(PLUGIN_SOURCES
+    # module entry point and libobs boilerplate
+    src/plugin-main.c
+    "${CMAKE_CURRENT_BINARY_DIR}/plugin-support.c"
+    # engine log routing into blog()
+    src/source/log-host.cpp
+    # OBS source integration
+    src/source/kwin-source.cpp)
+
+add_library(${PROJECT_NAME} MODULE ${PLUGIN_SOURCES})
+target_link_libraries(${PROJECT_NAME} PRIVATE obskwin_engine ${LIBOBS_LIBRARIES})
 
 target_compile_definitions(${PROJECT_NAME} PRIVATE PLUGIN_FQDN="${PROJECT_FQDN}")
 
 target_link_directories(${PROJECT_NAME} PRIVATE ${LIBOBS_LIBRARY_DIRS})
-target_link_libraries(
-  ${PROJECT_NAME}
-  PRIVATE ${LIBOBS_LIBRARIES} PkgConfig::PIPEWIRE
-          PkgConfig::WAYLAND_CLIENT)
+target_include_directories(${PROJECT_NAME} SYSTEM PRIVATE "${LIBOBS_MODULE_INCLUDE_DIR}")
 
 set_target_properties(
   ${PROJECT_NAME} PROPERTIES PREFIX "" OUTPUT_NAME ${PROJECT_NAME}
                              C_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+
+# ---------------------------------------------------------------------------
+# Helper executable
+#
+# Runs the capture as a child process of OBS so that KWin's pid-based
+# screencast filter hides the helper instead of OBS, letting OBS appear in
+# its own recordings when the corresponding source option is enabled.
+# ---------------------------------------------------------------------------
+add_executable(obs-kwin-capture-helper src/helper/helper-main.cpp)
+target_link_libraries(obs-kwin-capture-helper PRIVATE obskwin_engine)
+set_target_properties(obs-kwin-capture-helper PROPERTIES C_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 
 # ---------------------------------------------------------------------------
 # Install layout matching OBS' user-plugin directory structure:
@@ -156,6 +182,7 @@ set_target_properties(
 # or simply: cmake --build cmake-build-linux --target install-user
 # ---------------------------------------------------------------------------
 install(TARGETS ${PROJECT_NAME} LIBRARY DESTINATION bin/64bit)
+install(TARGETS obs-kwin-capture-helper RUNTIME DESTINATION bin/64bit)
 install(DIRECTORY data/ DESTINATION data)
 
 add_custom_target(
