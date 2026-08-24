@@ -138,6 +138,169 @@ bool KwinPermission::find_matching_exec(const std::filesystem::path &file, const
 	return exec.has_value() && *exec == exec_path;
 }
 
+namespace {
+
+/// True if the file already requests the screencast interface.
+bool grants_screencast(const std::filesystem::path &file)
+{
+	std::ifstream stream(file);
+	if (!stream.is_open())
+		return false;
+	std::string line;
+	while (std::getline(stream, line)) {
+		constexpr const char kKey[] = "X-KDE-Wayland-Interfaces=";
+		if (line.compare(0, sizeof(kKey) - 1, kKey) != 0)
+			continue;
+		return line.find("zkde_screencast_unstable_v1") != std::string::npos;
+	}
+	return false;
+}
+
+/**
+ * Copy @p source to @p target, requesting the KWin screencast interface.
+ *
+ * Existing keys are kept verbatim; only the interface key is replaced or
+ * inserted into the leading [Desktop Entry] section.
+ */
+bool write_interface_override(const std::filesystem::path &source, const std::filesystem::path &target)
+{
+	std::ifstream in(source);
+	if (!in.is_open())
+		return false;
+	std::ofstream out(target);
+	if (!out.is_open())
+		return false;
+
+	constexpr const char kKey[] = "X-KDE-Wayland-Interfaces=";
+	constexpr const char kValue[] = "X-KDE-Wayland-Interfaces=zkde_screencast_unstable_v1\n";
+	bool inserted = false;
+	bool in_first_section = true;
+	std::string line;
+	while (std::getline(in, line)) {
+		if (!line.empty() && line.front() == '[' && line != "[Desktop Entry]")
+			in_first_section = false;
+		if (in_first_section && line.compare(0, sizeof(kKey) - 1, kKey) == 0) {
+			out << kValue;
+			inserted = true;
+			continue;
+		}
+		out << line << '\n';
+	}
+	if (!inserted)
+		out << kValue;
+	return true;
+}
+
+} // namespace
+
+KwinPermission::Status KwinPermission::ensure()
+{
+	if (initialized_)
+		return cached_status_;
+	initialized_ = true;
+	cached_status_ = Status::Failed;
+
+	if (permission_checks_disabled()) {
+		log_info("[kwin-permission] KWin permission checks are deactivated");
+		cached_status_ = Status::Granted;
+		return cached_status_;
+	}
+
+	const std::string exec_path = current_executable().string();
+	const std::string system_entry_name = std::string(kEntryPrefix) + ".desktop";
+
+	// System-wide entries are usually shipped alongside a packaged plugin.
+	for (const auto &base : system_data_dirs()) {
+		std::filesystem::path candidate = base / "applications" / system_entry_name;
+		if (find_matching_exec(candidate, exec_path)) {
+			log_info("[kwin-permission] using system entry %s", candidate.c_str());
+			cached_status_ = Status::Granted;
+			return cached_status_;
+		}
+	}
+
+	const std::filesystem::path user_dir = user_applications_dir();
+	if (user_dir.empty()) {
+		log_error("[kwin-permission] cannot determine XDG application directory");
+		return cached_status_;
+	}
+	std::error_code ec;
+	std::filesystem::create_directories(user_dir, ec);
+	if (ec && !std::filesystem::is_directory(user_dir)) {
+		log_error("[kwin-permission] cannot create %s: %s", user_dir.c_str(), ec.message().c_str());
+		return cached_status_;
+	}
+
+	prune_stale_entries(user_dir, kEntryPrefix, exec_path);
+
+	// Keep a previously created entry for this exact executable.
+	bool have_own_entry = false;
+	for (const auto &entry : std::filesystem::directory_iterator(user_dir)) {
+		if (entry.path().filename().string().starts_with(kEntryPrefix) &&
+		    find_matching_exec(entry.path(), exec_path)) {
+			have_own_entry = true;
+			break;
+		}
+	}
+
+	/**
+	 * Prefer extending the application's own desktop file. KWin resolves
+	 * permissions by Exec match and keeps the first service it finds, so
+	 * an unrelated system entry for the same executable (e.g.
+	 * com.obsproject.Studio.desktop) can outrank a temporary entry of
+	 * ours depending on cache order. Overriding that exact file id in
+	 * the user directory wins deterministically over any system copy,
+	 * and we drop our now-redundant temporary ones for this executable.
+	 */
+	for (const auto &base : system_data_dirs()) {
+		const std::filesystem::path applications = base / "applications";
+		std::error_code scan_ec;
+		for (const auto &candidate : std::filesystem::directory_iterator(applications, scan_ec)) {
+			if (scan_ec)
+				break;
+			if (!find_matching_exec(candidate.path(), exec_path))
+				continue;
+
+			const std::filesystem::path target = user_dir / candidate.path().filename();
+			bool usable = std::filesystem::exists(target) && grants_screencast(target);
+			if (!usable) {
+				usable = write_interface_override(candidate.path(), target) &&
+					 grants_screencast(target);
+			}
+			if (usable) {
+				// Remove superseded temporary entries of ours.
+				for (const auto &entry : std::filesystem::directory_iterator(user_dir)) {
+					if (!entry.path().filename().string().starts_with(kEntryPrefix))
+						continue;
+					if (find_matching_exec(entry.path(), exec_path))
+						std::filesystem::remove(entry.path(), ec);
+				}
+				log_info("[kwin-permission] using %s", std::filesystem::exists(target)
+									       ? "existing user override"
+									       : "created user override");
+				cached_status_ = Status::Granted;
+				return cached_status_;
+			}
+			log_warning("[kwin-permission] failed to write %s", target.c_str());
+		}
+	}
+
+	if (have_own_entry) {
+		cached_status_ = Status::Granted;
+		return cached_status_;
+	}
+
+	if (!create_temporary_entry(user_dir, kEntryPrefix, exec_path))
+		return cached_status_;
+
+	log_info("[kwin-permission] waiting %d s for KWin to pick up the new entry",
+		 (int)kCompositorPickupDelay.count());
+	std::this_thread::sleep_for(kCompositorPickupDelay);
+
+	cached_status_ = Status::CreatedTempEntry;
+	return cached_status_;
+}
+
 void KwinPermission::prune_stale_entries(const std::filesystem::path &dir, const std::string &prefix,
 					 const std::string &exec_path)
 {
@@ -185,72 +348,6 @@ bool KwinPermission::create_temporary_entry(const std::filesystem::path &dir, co
 
 	log_info("[kwin-permission] created temporary KWin permission entry %s", file.c_str());
 	return true;
-}
-
-KwinPermission::Status KwinPermission::ensure()
-{
-	if (initialized_)
-		return cached_status_;
-	initialized_ = true;
-	cached_status_ = Status::Failed;
-
-	if (permission_checks_disabled()) {
-		log_info("[kwin-permission] KWin permission checks are deactivated");
-		cached_status_ = Status::Granted;
-		return cached_status_;
-	}
-
-	const std::string exec_path = current_executable().string();
-	const std::string system_entry_name = std::string(kEntryPrefix) + ".desktop";
-
-	// System-wide entries are usually shipped alongside a packaged plugin.
-	for (const auto &base : system_data_dirs()) {
-		std::filesystem::path candidate = base / "applications" / system_entry_name;
-		if (find_matching_exec(candidate, exec_path)) {
-			log_info("[kwin-permission] using system entry %s", candidate.c_str());
-			cached_status_ = Status::Granted;
-			return cached_status_;
-		}
-	}
-
-	// No system entry: maintain a temporary per-user one.
-	const std::filesystem::path user_dir = user_applications_dir();
-	if (user_dir.empty()) {
-		log_error("[kwin-permission] cannot determine XDG application directory");
-		return cached_status_;
-	}
-	std::error_code ec;
-	std::filesystem::create_directories(user_dir, ec);
-	if (ec && !std::filesystem::is_directory(user_dir)) {
-		log_error("[kwin-permission] cannot create %s: %s", user_dir.c_str(), ec.message().c_str());
-		return cached_status_;
-	}
-
-	prune_stale_entries(user_dir, kEntryPrefix, exec_path);
-
-	// Keep a previously created entry for this exact executable.
-	bool have_own_entry = false;
-	for (const auto &entry : std::filesystem::directory_iterator(user_dir)) {
-		if (entry.path().filename().string().starts_with(kEntryPrefix) &&
-		    find_matching_exec(entry.path(), exec_path)) {
-			have_own_entry = true;
-			break;
-		}
-	}
-	if (have_own_entry) {
-		cached_status_ = Status::Granted;
-		return cached_status_;
-	}
-
-	if (!create_temporary_entry(user_dir, kEntryPrefix, exec_path))
-		return cached_status_;
-
-	log_info("[kwin-permission] waiting %d s for KWin to pick up the new entry",
-		 (int)kCompositorPickupDelay.count());
-	std::this_thread::sleep_for(kCompositorPickupDelay);
-
-	cached_status_ = Status::CreatedTempEntry;
-	return cached_status_;
 }
 
 } // namespace obskwin
