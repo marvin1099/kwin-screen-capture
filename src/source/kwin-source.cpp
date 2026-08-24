@@ -123,7 +123,10 @@ void deliver_frame(KwinSource *self, const VideoFrameView &view)
 	frame.width = view.width;
 	frame.height = view.height;
 	frame.format = obs_format(view.format);
-	frame.timestamp = view.timestamp_ns;
+	// Stamp with OBS's own monotonic clock: PipeWire buffer timestamps live
+	// in the compositor graph domain and read as ancient samples to
+	// libobs, which then silently drops every async frame (black source).
+	frame.timestamp = now_ns();
 	frame.full_range = true;
 
 	obs_source_output_video(self->source, &frame);
