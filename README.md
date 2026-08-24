@@ -14,13 +14,39 @@ No `xdg-desktop-portal` round-trip is involved: no permission dialog per
 source, no portal dependency at capture time, and capture works even when the
 portal service misbehaves.
 
+## Advantages over portal-based capture
+
+- **OBS stays out of the picture by default.** The compositor hides the
+  recording client's own windows from the stream, so your capture shows
+  exactly what a viewer would see. (Need OBS in frame? Enable
+  *Capture OBS (helper process)*.)
+- **No permission dialog.** Portal screen capture asks for confirmation
+  on every new stream; this plugin talks to KWin directly and just runs.
+- **A shorter, more direct pipeline.** Frames come straight out of the
+  compositor over PipeWire instead of being relayed through
+  xdg-desktop-portal. That removes an entire moving part - fewer places
+  for things to go wrong (no guarantees, but it is less machinery).
+- **Stable under heavy compositing.** The portal ScreenCast path is known
+  to flicker when the desktop does a lot of compositing at once (heavy
+  blur effects, for example). This has not been observed with the direct
+  path - possibly luck, but the shorter pipeline gives fewer reasons for
+  it to happen.
+
 ## Features
 
 - Monitor capture straight from the compositor (SDR, packed RGB)
+- DMA-BUF zero-copy: frames are imported as GPU textures, never copied on
+  the CPU; automatic fallback to shared memory when imports fail
+- **Capture OBS** mode: routes the capture through a small helper process
+  so KWin's screencast filter no longer hides OBS itself - enable it to
+  record OBS while it records the screen (see below)
 - Cursor rendered into the stream or hidden entirely
 - Outputs ordered by KDE's user-visible arrangement (`kde_output_order_v1`)
 - Automatic retry when the compositor ends a stream
 - First-class support for KWin's interface permission system
+- 10-bit ready: offers and can import `XRGB2101010`/`XBGR2101010`; used
+  automatically once KWin streams HDR content (KWin 6.7 still streams
+  8-bit even with an output in PQ)
 
 ## Requirements
 
@@ -29,7 +55,7 @@ portal service misbehaves.
 - PipeWire 0.3.49+
 - wayland-client 1.20+
 
-## Building (Arch/Garuda)
+## Building (Arch)
 
 ```sh
 sudo pacman -S --needed base-devel cmake ninja pkgconf obs-studio pipewire wayland
@@ -49,11 +75,33 @@ Resulting layout:
 
 ```
 ~/.config/obs-studio/plugins/obs-kwin-capture/
-├── bin/64bit/obs-kwin-capture.so
+├── bin/64bit/
+│   ├── obs-kwin-capture.so
+│   └── obs-kwin-capture-helper
 └── data/locale/en-US.ini
 ```
 
-Then restart OBS and add the source **"KWin Screen Capture (Direct)"**.
+Then restart OBS and add the source **"ZKDE Screencast Protocol"**.
+
+## Recording OBS itself (helper mode)
+
+KWin's screencast filter removes any window whose surface belongs to the
+recording client - so in direct mode OBS is invisible in its own capture.
+Enable the **Capture OBS (helper process)** checkbox in the source
+properties to work around this:
+
+- The plugin spawns `obs-kwin-capture-helper` (installed next to the
+  plugin `.so`) and delegates the whole capture pipeline to it.
+- The helper owns the Wayland session and PipeWire stream; frames travel
+  to OBS over a private Unix socket as DMA-BUF file descriptors or shared
+  memory, preserving zero-copy import.
+- Buffer circulation is paced with explicit acknowledgements so exactly
+  one frame is ever in flight.
+- The helper exits automatically when OBS dies (socket EOF), so no orphan
+  processes linger.
+
+The toggle works per-source and can be flipped at any time; the capture
+restarts transparently.
 
 ## KWin's permission system
 
@@ -61,12 +109,17 @@ KWin only offers `zkde_screencast_unstable_v1` to applications that present a
 `.desktop` entry declaring the interface, whose `Exec=` matches the connecting
 binary. The plugin handles this automatically:
 
-1. If a matching system-wide entry exists (`$XDG_DATA_DIRS/applications`), it
-   is used as-is.
+1. If a matching system-wide entry exists (`$XDG_DATA_DIRS/applications`),
+   the plugin writes a user-level override of it under
+   `$XDG_DATA_HOME/applications/` adding the required interface (system
+   files are never modified; KWin prefers user overrides). This also
+   defeats shadowing: after a cache rebuild KWin may otherwise pick the
+   system entry - which lacks the declaration - and deny everything.
 2. Otherwise a temporary entry is created under
-   `$XDG_DATA_HOME/applications/` pointing at the running OBS binary. The very
-   first capture after this may be delayed ~3 seconds while KWin picks up the
-   new file; stale entries from removed binaries are pruned automatically.
+   `$XDG_DATA_HOME/applications/` pointing at the running OBS binary.
+   The very first capture after this may be delayed ~3 seconds while
+   KWin picks up the new file; stale entries from removed binaries are
+   pruned automatically.
 
 To disable these checks completely (not recommended):
 
@@ -82,10 +135,15 @@ src/
 ├── plugin-support.{h,c.in}    libobs logging boilerplate
 ├── source/
 │   └── kwin-source.cpp        obs_source_info, properties UI, frame delivery
+├── helper/
+│   └── helper-main.cpp        Standalone capture process (helper mode)
 └── engine/                    Capture engine (no direct <obs.h> includes)
     ├── types.hpp              Shared value types (frames, outputs, cursors)
     ├── log.hpp                Logging seam into libobs
     ├── capture-session.*      Orchestrates permission + Wayland + PipeWire
+    ├── ipc/
+    │   ├── protocol.*         Wire protocol between plugin and helper
+    │   └── helper-client.*    Socket transport, spawn/reap, frame pump
     ├── kwin/
     │   ├── permission.*       .desktop-file permission management
     │   └── screencast-session.*  Direct zkde-screencast session
@@ -96,12 +154,24 @@ src/
 Wayland protocol marshalling code is generated at build time with
 `wayland-scanner` from the XMLs vendored under `src/wayland/protocols/`.
 
+## Environment variables
+
+| Variable | Values | Effect |
+| --- | --- | --- |
+| `KWIN_WAYLAND_NO_PERMISSION_CHECKS` | `1` | Disables KWin's interface permission checks entirely (see above; not recommended). |
+| `OBSKWIN_TRANSPORT` | `shm` | Forces shared-memory frames, disables DMA-BUF import. |
+| | `linear` | Restricts DMA-BUF negotiation to linear layouts. |
+| | unset / `auto` | Default: whatever the device reports. |
+
 ## Limitations & roadmap
 
 - Window and region capture (`stream_window`, `stream_region`) are natural
   next steps; the engine already speaks the required protocol version.
-- DMA-BUF zero-copy into OBS textures (currently SHM buffers are copied once).
-- HDR / 10-bit formats (XBGR2101010) are rejected for now.
+- HDR/10-bit pixels are fully plumbed on the OBS side, but KWin 6.7
+  publishes only 8-bit (`BGRx`/`BGRA`) screencast formats even when an
+  output runs in PQ - the plugin upgrades automatically once that changes.
+  An SDR capture in a Rec. 2100 PQ canvas looks slightly dimmer because
+  SDR content is tone-mapped at the configured SDR white level.
 - The private protocol may change across KWin releases without notice; the
   plugin binds conservatively (v6 max, v1 requests).
 
