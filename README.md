@@ -63,8 +63,8 @@ The archive contains the plugin and its helper binary; no build step needed.
 - Per-source **Capture window** checkbox switches the target selector. The
   selected monitor and window are remembered independently; unplugged
   monitors and closed windows remain selected and restore when they return
-- DMA-BUF zero-copy: frames are imported as GPU textures, never copied on
-  the CPU; automatic fallback to shared memory when imports fail
+- DMA-BUF GPU import: frames are sampled into OBS-owned textures without
+  CPU readback; automatic fallback to shared memory when imports fail
 - **Capture OBS** mode: routes the capture through a small helper process
   so KWin's screencast filter no longer hides OBS itself; enable it to
   record OBS while it records the screen (see below)
@@ -138,7 +138,7 @@ properties to work around this:
   plugin `.so`) and delegates the whole capture pipeline to it.
 - The helper owns the Wayland session and PipeWire stream; frames travel
   to OBS over a private Unix socket as DMA-BUF file descriptors or shared
-  memory, preserving zero-copy import.
+  memory, preserving GPU import without a CPU pixel copy.
 - Buffer circulation is paced with explicit acknowledgements so exactly
   one frame is ever in flight.
 - The helper exits automatically when OBS dies (socket EOF), so no orphan
@@ -212,6 +212,9 @@ Wayland protocol marshalling code is generated at build time with
 
 ## Limitations & roadmap
 
+- Resizing a captured window can produce distorted frames. This has also
+  been observed with portal-based capture and remains unresolved; this
+  release does not apply a KWin compositor workaround.
 - Region capture (`stream_region`) is a natural next step; the engine already
   speaks the required protocol version.
 - HDR/10-bit import is not currently verified. Tested KWin 6.7 publishes

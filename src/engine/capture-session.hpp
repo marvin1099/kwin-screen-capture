@@ -81,7 +81,6 @@ struct CaptureSettings {
 class CaptureSession {
 public:
 	using FrameCallback = std::function<void(const VideoFrameView &)>;
-	using FormatCallback = std::function<void(uint32_t, uint32_t)>;
 	using ErrorCallback = std::function<void(const std::string &)>;
 
 	CaptureSession() = default;
@@ -100,10 +99,9 @@ public:
 	 * @brief Begin capturing the configured target.
 	 *
 	 * @param error_out Receives the failure reason when returning false.
-	 * @param on_format Receives PipeWire stream dimensions as soon as they are negotiated.
 	 */
 	bool start(const CaptureSettings &settings, FrameCallback on_frame, ErrorCallback on_error,
-		   std::string *error_out, FormatCallback on_format = {});
+		   std::string *error_out);
 
 	/** Stop capturing and release all resources; idempotent. */
 	void stop();

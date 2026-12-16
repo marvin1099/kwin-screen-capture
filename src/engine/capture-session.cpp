@@ -64,7 +64,7 @@ void CaptureSession::forward_error(const std::string &message)
 }
 
 bool CaptureSession::start(const CaptureSettings &settings, FrameCallback on_frame, ErrorCallback on_error,
-			   std::string *error_out, FormatCallback on_format)
+			   std::string *error_out)
 {
 	const auto fail = [this, &error_out](std::string reason) {
 		stop();
@@ -119,8 +119,7 @@ bool CaptureSession::start(const CaptureSettings &settings, FrameCallback on_fra
 
 	if (!consumer_.start(
 		    request->node_id, request->object_serial, settings_.format_capabilities(), wayland_events,
-		    std::move(on_frame), std::move(on_format),
-		    [this](const std::string &message) { forward_error(message); }, error_out)) {
+		    std::move(on_frame), [this](const std::string &message) { forward_error(message); }, error_out)) {
 		stop();
 		return false;
 	}

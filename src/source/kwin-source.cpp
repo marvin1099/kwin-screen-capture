@@ -218,12 +218,8 @@ struct KwinSource {
 	gs_texture_t *texture = nullptr; ///< Currently displayed content.
 	bool texture_is_dmabuf = false;
 	VideoPixelFormat texture_format = VideoPixelFormat::BGRX;
-	uint32_t stream_width = 0; ///< Latest size reported by the active PipeWire stream.
-	uint32_t stream_height = 0;
-	uint32_t texture_width = 0; ///< Allocated texture size; DMA-BUF storage grows but does not shrink.
+	uint32_t texture_width = 0; ///< Current frame texture dimensions.
 	uint32_t texture_height = 0;
-	uint32_t texture_content_width = 0; ///< Pixel extent currently copied into @p texture.
-	uint32_t texture_content_height = 0;
 	bool logged_dmabuf_success = false;
 	bool logged_shm_upload = false;
 	bool logged_first_render = false;
@@ -324,12 +320,6 @@ void present_frame(KwinSource *self, const VideoFrameView &view)
 	if (color == GS_UNKNOWN || view.width == 0 || view.height == 0)
 		return;
 
-	{
-		std::scoped_lock render(self->render_lock);
-		self->stream_width = view.width;
-		self->stream_height = view.height;
-	}
-
 	if (view.dmabuf_planes > 0) {
 		// GPU buffer path: import as a texture. The fds stay open
 		// until the next process cycle - far beyond this synchronous
@@ -356,18 +346,12 @@ void present_frame(KwinSource *self, const VideoFrameView &view)
 		const auto storage_format = color == GS_R10G10B10A2 ? color : GS_RGBA;
 		std::scoped_lock render(self->render_lock);
 		const bool compatible = self->texture && self->texture_is_dmabuf && self->texture_format == view.format;
-		if (!compatible || self->texture_width < view.width || self->texture_height < view.height) {
-			const uint32_t capacity_width = compatible ? std::max(self->texture_width, view.width)
-								   : view.width;
-			const uint32_t capacity_height = compatible ? std::max(self->texture_height, view.height)
-								    : view.height;
+		if (!compatible || self->texture_width != view.width || self->texture_height != view.height) {
 			// Do not retain the imported PipeWire buffer as the source
 			// texture: PipeWire may recycle it while OBS is still drawing.
 			// Snapshot it into a reusable OBS-owned render target instead.
-			// Keep its allocation while the window shrinks so each resize
-			// step does not force another GPU texture allocation.
-			gs_texture_t *replacement = gs_texture_create(capacity_width, capacity_height, storage_format,
-								      1, nullptr, GS_RENDER_TARGET);
+			gs_texture_t *replacement =
+				gs_texture_create(view.width, view.height, storage_format, 1, nullptr, GS_RENDER_TARGET);
 			if (!replacement) {
 				gs_texture_destroy(imported);
 				const uint32_t failures = ++self->dmabuf_failures;
@@ -382,16 +366,12 @@ void present_frame(KwinSource *self, const VideoFrameView &view)
 			self->texture = replacement;
 			self->texture_is_dmabuf = true;
 			self->texture_format = view.format;
-			self->texture_width = capacity_width;
-			self->texture_height = capacity_height;
-			self->texture_content_width = 0;
-			self->texture_content_height = 0;
 		}
 
 		snapshot_dmabuf(self->texture, imported, view.width, view.height);
 		gs_texture_destroy(imported);
-		self->texture_content_width = view.width;
-		self->texture_content_height = view.height;
+		self->texture_width = view.width;
+		self->texture_height = view.height;
 		self->dmabuf_failures = 0;
 		if (!self->logged_dmabuf_success) {
 			self->logged_dmabuf_success = true;
@@ -426,8 +406,6 @@ void present_frame(KwinSource *self, const VideoFrameView &view)
 				  view.stride);
 	}
 	gs_texture_set_image(self->texture, static_cast<const uint8_t *>(view.data), view.stride, false);
-	self->texture_content_width = view.width;
-	self->texture_content_height = view.height;
 }
 
 void deliver_frame(KwinSource *self, const VideoFrameView &view)
@@ -464,25 +442,6 @@ void run_attempt(KwinSource *self, uint64_t generation, const CaptureSettings &a
 		}
 		deliver_frame(source, view);
 	};
-	const auto on_format = [target, generation](uint32_t width, uint32_t height) {
-		std::scoped_lock target_lock(target->mutex);
-		KwinSource *source = target->source;
-		if (!source || target->generation != generation)
-			return;
-		{
-			std::scoped_lock lock(source->lock);
-			if (!source->active || source->generation != generation || source->session_dead)
-				return;
-		}
-
-		// PipeWire can announce a new size before the first frame from its
-		// replacement buffer pool arrives. Expose that size immediately, but
-		// keep drawing the old texture at its native pixels until it catches
-		// up; video_render crops or pads instead of scaling it.
-		std::scoped_lock render(source->render_lock);
-		source->stream_width = width;
-		source->stream_height = height;
-	};
 	const auto on_error = [target, generation](const std::string &message) {
 		// Fatal errors surface on engine threads where tearing down
 		// would self-deadlock. Record the failure; the owning thread
@@ -506,8 +465,7 @@ void run_attempt(KwinSource *self, uint64_t generation, const CaptureSettings &a
 	if (use_helper) {
 		ok = helper->start(attempt_settings, on_frame, on_error, &error);
 	} else {
-		ok = session->start(attempt_settings, std::move(on_frame), std::move(on_error), &error,
-				    std::move(on_format));
+		ok = session->start(attempt_settings, std::move(on_frame), std::move(on_error), &error);
 	}
 
 	std::scoped_lock lock(self->lock);
@@ -606,12 +564,8 @@ void release_render_state(KwinSource *self)
 	std::scoped_lock render(self->render_lock);
 	gs_texture_destroy(self->texture);
 	self->texture = nullptr;
-	self->stream_width = 0;
-	self->stream_height = 0;
 	self->texture_width = 0;
 	self->texture_height = 0;
-	self->texture_content_width = 0;
-	self->texture_content_height = 0;
 }
 
 void apply_settings(KwinSource *self, obs_data_t *settings);
@@ -981,33 +935,19 @@ void video_render(void *data, gs_effect_t *)
 	gs_texture_t *texture;
 	uint32_t texture_width;
 	uint32_t texture_height;
-	uint32_t texture_content_width;
-	uint32_t texture_content_height;
-	uint32_t stream_width;
-	uint32_t stream_height;
 	{
 		std::scoped_lock render(self->render_lock);
 		texture = self->texture;
 		texture_width = self->texture_width;
 		texture_height = self->texture_height;
-		texture_content_width = self->texture_content_width;
-		texture_content_height = self->texture_content_height;
-		stream_width = self->stream_width;
-		stream_height = self->stream_height;
 	}
 	if (!texture)
 		return;
 
-	const uint32_t draw_width = std::min(texture_content_width, stream_width);
-	const uint32_t draw_height = std::min(texture_content_height, stream_height);
-	if (draw_width == 0 || draw_height == 0)
-		return;
-
 	if (!self->logged_first_render) {
 		self->logged_first_render = true;
-		obskwin::log_info("[source] first video_render: texture=%p capacity=%ux%u content=%ux%u stream=%ux%u",
-				  (void *)texture, texture_width, texture_height, texture_content_width,
-				  texture_content_height, stream_width, stream_height);
+		obskwin::log_info("[source] first video_render: texture=%p size=%ux%u", (void *)texture,
+				  texture_width, texture_height);
 	}
 
 	// CUSTOM_DRAW sources are called with a null effect by libobs and are
@@ -1023,7 +963,7 @@ void video_render(void *data, gs_effect_t *)
 	gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
 
 	while (gs_effect_loop(default_effect, "Draw"))
-		gs_draw_sprite_subregion(texture, 0, 0, 0, draw_width, draw_height);
+		gs_draw_sprite(texture, 0, 0, 0);
 
 	gs_blend_state_pop();
 }
@@ -1032,14 +972,14 @@ uint32_t get_width(void *data)
 {
 	auto *self = static_cast<KwinSource *>(data);
 	std::scoped_lock render(self->render_lock);
-	return self->stream_width;
+	return self->texture_width;
 }
 
 uint32_t get_height(void *data)
 {
 	auto *self = static_cast<KwinSource *>(data);
 	std::scoped_lock render(self->render_lock);
-	return self->stream_height;
+	return self->texture_height;
 }
 
 } // namespace

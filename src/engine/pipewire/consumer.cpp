@@ -173,15 +173,13 @@ struct PipeWireConsumer::Impl {
 	// Delivery plumbing.
 	std::mutex delivery_mutex;
 	FrameCallback on_frame;
-	FormatCallback on_format;
 	ErrorCallback on_error;
 	bool error_reported = false;
 
-	void store_callbacks(FrameCallback frame_cb, FormatCallback format_cb, ErrorCallback error_cb)
+	void store_callbacks(FrameCallback frame_cb, ErrorCallback error_cb)
 	{
 		std::scoped_lock lock(delivery_mutex);
 		on_frame = std::move(frame_cb);
-		on_format = std::move(format_cb);
 		on_error = std::move(error_cb);
 		error_reported = false;
 	}
@@ -190,7 +188,6 @@ struct PipeWireConsumer::Impl {
 	{
 		std::scoped_lock lock(delivery_mutex);
 		on_frame = nullptr;
-		on_format = nullptr;
 		on_error = nullptr;
 	}
 
@@ -229,17 +226,6 @@ struct PipeWireConsumer::Impl {
 			local(view);
 	}
 
-	void deliver_format(uint32_t frame_width, uint32_t frame_height)
-	{
-		FormatCallback local;
-		{
-			std::scoped_lock lock(delivery_mutex);
-			local = on_format;
-		}
-		if (local)
-			local(frame_width, frame_height);
-	}
-
 	/// Release all PipeWire resources. Requires that the loop thread has
 	/// been stopped beforehand so no events can fire during destruction.
 	void teardown()
@@ -269,14 +255,14 @@ struct PipeWireConsumer::Impl {
 		buffer_pool_available = false;
 	}
 
-	static void state_changed(void *data, enum pw_stream_state old, enum pw_stream_state state,
+	static void state_changed(void *data, enum pw_stream_state, enum pw_stream_state state,
 				  const char *error_message);
 	static void param_changed(void *data, uint32_t id, const struct spa_pod *param);
 	static void process(void *data);
 	static void external_fd_ready(void *data, int fd, uint32_t mask);
 };
 
-void PipeWireConsumer::Impl::state_changed(void *data, enum pw_stream_state old, enum pw_stream_state state,
+void PipeWireConsumer::Impl::state_changed(void *data, enum pw_stream_state, enum pw_stream_state state,
 					   const char *error_message)
 {
 	auto *self = static_cast<Impl *>(data);
@@ -297,15 +283,6 @@ void PipeWireConsumer::Impl::state_changed(void *data, enum pw_stream_state old,
 	default:
 		self->buffer_pool_available = !self->stream_terminated &&
 					      (state == PW_STREAM_STATE_PAUSED || state == PW_STREAM_STATE_STREAMING);
-		if (old == PW_STREAM_STATE_STREAMING && state == PW_STREAM_STATE_PAUSED) {
-			// A window resize makes KWin pause the stream, renegotiate the
-			// frame dimensions, then resume it. Return our last borrowed
-			// buffer and flush any older frames still queued with the
-			// previous geometry before the new format is applied.
-			self->recycle_held_buffer();
-			if (self->stream && pw_stream_flush(self->stream, false) < 0)
-				log_warning("[pipewire] failed to flush frames after stream pause");
-		}
 		break;
 	}
 }
@@ -349,7 +326,6 @@ void PipeWireConsumer::Impl::param_changed(void *data, uint32_t id, const struct
 	const uint32_t drm_format = translate_to_drm_fourcc(*negotiated);
 	const bool dmabuf_negotiated = spa_pod_find_prop(param, nullptr, SPA_FORMAT_VIDEO_modifier) != nullptr;
 	const uint64_t drm_modifier = dmabuf_negotiated ? info.modifier : kDrmModifierInvalid;
-	const bool size_changed = self->width != info.size.width || self->height != info.size.height;
 	if (self->width != info.size.width || self->height != info.size.height || self->format != *negotiated ||
 	    self->drm_format != drm_format || self->dmabuf_negotiated != dmabuf_negotiated ||
 	    self->drm_modifier != drm_modifier) {
@@ -391,8 +367,6 @@ void PipeWireConsumer::Impl::param_changed(void *data, uint32_t id, const struct
 		&builder, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta, SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Header),
 		SPA_PARAM_META_size, SPA_POD_Int(sizeof(struct spa_meta_header))));
 	pw_stream_update_params(self->stream, params, 2);
-	if (size_changed)
-		self->deliver_format(self->width, self->height);
 }
 
 void PipeWireConsumer::Impl::process(void *data)
@@ -569,8 +543,8 @@ PipeWireConsumer::~PipeWireConsumer()
 }
 
 bool PipeWireConsumer::start(uint32_t node_id, uint64_t object_serial, const StreamFormatCapabilities &caps,
-			     const ExternalEventSource &external, FrameCallback on_frame, FormatCallback on_format,
-			     ErrorCallback on_error, std::string *error_out)
+			     const ExternalEventSource &external, FrameCallback on_frame, ErrorCallback on_error,
+			     std::string *error_out)
 {
 	ensure_pipewire_initialized();
 
@@ -583,7 +557,7 @@ bool PipeWireConsumer::start(uint32_t node_id, uint64_t object_serial, const Str
 		return false;
 	};
 
-	impl_->store_callbacks(std::move(on_frame), std::move(on_format), std::move(on_error));
+	impl_->store_callbacks(std::move(on_frame), std::move(on_error));
 	impl_->external_fd = external.fd;
 	impl_->external_dispatch = external.dispatch;
 	impl_->stream_terminated = false;
