@@ -17,23 +17,27 @@
  * <https://www.gnu.org/licenses/>.
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include "helper-client.hpp"
 
-#include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
-#include <fcntl.h>
 #include <filesystem>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <poll.h>
 #include <spawn.h>
+#include <system_error>
 #include <sys/mman.h>
-#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -41,7 +45,11 @@
 #include <unistd.h>
 
 #include "../log.hpp"
+#include "frame-memory.hpp"
 #include "protocol.hpp"
+#include "start-payload.hpp"
+
+extern char **environ;
 
 namespace obskwin::ipc {
 
@@ -83,6 +91,12 @@ struct ReceivedMessage {
 	int fds[4] = {-1, -1, -1, -1};
 	uint32_t fd_count = 0;
 
+	~ReceivedMessage() { close_fds(); }
+
+	ReceivedMessage() = default;
+	ReceivedMessage(const ReceivedMessage &) = delete;
+	ReceivedMessage &operator=(const ReceivedMessage &) = delete;
+
 	void close_fds()
 	{
 		for (uint32_t i = 0; i < fd_count; ++i) {
@@ -91,6 +105,19 @@ struct ReceivedMessage {
 			fds[i] = -1;
 		}
 		fd_count = 0;
+	}
+};
+
+struct ScopedFdArray {
+	int *fds = nullptr;
+	uint32_t count = 0;
+
+	~ScopedFdArray()
+	{
+		for (uint32_t i = 0; i < count; ++i) {
+			if (fds[i] >= 0)
+				::close(fds[i]);
+		}
 	}
 };
 
@@ -133,9 +160,50 @@ std::optional<VideoPixelFormat> map_drm_format(uint32_t fourcc)
 	return std::nullopt;
 }
 
+bool decode_format_payload(const ReceivedMessage &message, FormatPayload *format_out)
+{
+	if (message.header.size != sizeof(FormatPayload) || message.fd_count != 0)
+		return false;
+	FormatPayload format;
+	memcpy(&format, message.payload.data(), sizeof(format));
+	if (format.width == 0 || format.height == 0 || format.width > 32768 || format.height > 32768 ||
+	    format.pixel_format > static_cast<uint8_t>(VideoPixelFormat::XBGR210) || format.dmabuf_negotiated > 1 ||
+	    format.reserved[0] != 0 || format.reserved[1] != 0)
+		return false;
+	const auto mapped = map_drm_format(format.drm_format);
+	if (!mapped || static_cast<uint8_t>(*mapped) != format.pixel_format)
+		return false;
+	*format_out = format;
+	return true;
+}
+
+bool decode_error_payload(const ReceivedMessage &message, std::string &text)
+{
+	if (message.fd_count != 0)
+		return false;
+	if (message.header.size == 0) {
+		text = "helper reported an error";
+		return true;
+	}
+	if (message.header.size < sizeof(ErrorPayload))
+		return false;
+
+	ErrorPayload payload;
+	memcpy(&payload, message.payload.data(), sizeof(payload));
+	const size_t available = message.header.size - sizeof(payload);
+	if (payload.message_length != available)
+		return false;
+	text.assign(reinterpret_cast<const char *>(message.payload.data()) + sizeof(payload), payload.message_length);
+	return true;
+}
+
 /// Blocking receive with optional timeout; false on EOF/error/timeout.
 bool recv_message(int socket_fd, ReceivedMessage &out, bool use_timeout, uint32_t timeout_ms, std::string *error_out)
 {
+	out.close_fds();
+	out.header = {};
+	out.payload.clear();
+
 	if (use_timeout) {
 		struct pollfd pfd = {.fd = socket_fd, .events = POLLIN, .revents = 0};
 		const int ready = poll(&pfd, 1, static_cast<int>(timeout_ms));
@@ -164,17 +232,37 @@ bool recv_message(int socket_fd, ReceivedMessage &out, bool use_timeout, uint32_
 	message.msg_controllen = control.size();
 
 	const ssize_t received = recvmsg(socket_fd, &message, MSG_CMSG_CLOEXEC);
+	// Own received descriptors before validating packet bytes; every reject
+	// path must close SCM_RIGHTS that the kernel already installed.
+	for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&message); cmsg; cmsg = CMSG_NXTHDR(&message, cmsg)) {
+		if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS || cmsg->cmsg_len < CMSG_LEN(0))
+			continue;
+		const uint8_t *data = reinterpret_cast<const uint8_t *>(CMSG_DATA(cmsg));
+		const size_t count = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+		for (size_t i = 0; i < count; ++i) {
+			int fd = -1;
+			memcpy(&fd, data + i * sizeof(int), sizeof(int));
+			if (out.fd_count < 4)
+				out.fds[out.fd_count++] = fd;
+			else if (fd >= 0)
+				::close(fd);
+		}
+	}
 	if (received < 0) {
+		out.close_fds();
 		if (error_out)
 			*error_out = "socket receive failed: " + errno_text();
 		return false;
 	}
 	if (received == 0) {
+		out.close_fds();
 		if (error_out)
 			*error_out = "helper closed the connection";
 		return false;
 	}
-	if ((message.msg_flags & MSG_TRUNC) != 0 || static_cast<size_t>(received) < sizeof(MessageHeader)) {
+	if ((message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) != 0 ||
+	    static_cast<size_t>(received) < sizeof(MessageHeader)) {
+		out.close_fds();
 		if (error_out)
 			*error_out = "malformed or incompatible message from helper";
 		return false;
@@ -193,24 +281,6 @@ bool recv_message(int socket_fd, ReceivedMessage &out, bool use_timeout, uint32_
 	if (out.header.size > 0)
 		memcpy(out.payload.data(), buffer + sizeof(MessageHeader), out.header.size);
 
-	// Collect ancillary descriptors; anything beyond our fixed capacity
-	// is closed immediately - the kernel duplicated them into our table
-	// on receive, so ignoring them would leak.
-	for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&message); cmsg; cmsg = CMSG_NXTHDR(&message, cmsg)) {
-		if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS)
-			continue;
-		const uint8_t *data = reinterpret_cast<const uint8_t *>(CMSG_DATA(cmsg));
-		const size_t count = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-		for (size_t i = 0; i < count; ++i) {
-			int fd = -1;
-			memcpy(&fd, data + i * sizeof(int), sizeof(int));
-			if (out.fd_count < 4)
-				out.fds[out.fd_count++] = fd;
-			else if (fd >= 0)
-				close(fd);
-		}
-	}
-
 	return true;
 }
 
@@ -220,11 +290,17 @@ struct HelperClient::Impl {
 	int socket_fd = -1;
 	pid_t child_pid = -1;
 	std::thread reader;
+	std::atomic<bool> reader_done{true};
 
 	FrameCallback on_frame;
 	ErrorCallback on_error;
 	bool error_reported = false;
-	bool running = false;
+
+	~Impl()
+	{
+		if (socket_fd >= 0)
+			::close(socket_fd);
+	}
 
 	// Shared memory ring for CPU frames. Owned through a shared pointer
 	// behind an atomic: the reader keeps its copy alive across frame
@@ -235,7 +311,7 @@ struct HelperClient::Impl {
 	bool send_message(MessageType type, const void *payload, size_t size, const int *fds, uint32_t fd_count,
 			  std::string *error_out)
 	{
-		if (size > kMaxMessageSize || fd_count > 4) {
+		if (size > kMaxMessageSize || fd_count > 4 || (size > 0 && !payload) || (fd_count > 0 && !fds)) {
 			if (error_out)
 				*error_out = "message exceeds protocol limits";
 			return false;
@@ -265,7 +341,7 @@ struct HelperClient::Impl {
 			memcpy(CMSG_DATA(cmsg), fds, fd_count * sizeof(int));
 		}
 
-		if (sendmsg(socket_fd, &message, 0) < 0) {
+		if (sendmsg(socket_fd, &message, MSG_NOSIGNAL) < 0) {
 			if (error_out)
 				*error_out = "socket send failed: " + errno_text();
 			return false;
@@ -295,6 +371,11 @@ struct HelperClient::Impl {
 
 void HelperClient::Impl::read_loop()
 {
+	struct ReaderDoneGuard {
+		std::atomic<bool> &done;
+		~ReaderDoneGuard() { done.store(true, std::memory_order_release); }
+	} reader_done_guard{reader_done};
+
 	for (;;) {
 		ReceivedMessage received;
 		std::string error;
@@ -305,10 +386,21 @@ void HelperClient::Impl::read_loop()
 
 		switch (static_cast<MessageType>(received.header.type)) {
 		case MessageType::Frame: {
-			if (received.header.size < sizeof(FramePayload))
-				break;
+			const auto reject_frame = [this](const char *reason) {
+				send_message(MessageType::Ack, nullptr, 0, nullptr, 0, nullptr);
+				report_error(reason);
+			};
+			if (received.header.size != sizeof(FramePayload)) {
+				reject_frame("helper sent a malformed frame message");
+				return;
+			}
 			FramePayload frame;
 			memcpy(&frame, received.payload.data(), sizeof(frame));
+			if (frame.is_dmabuf > 1 || frame.reserved != 0 || frame.width == 0 || frame.height == 0 ||
+			    frame.width > 32768 || frame.height > 32768) {
+				reject_frame("helper sent invalid frame geometry");
+				return;
+			}
 
 			VideoFrameView view;
 			view.timestamp_ns = frame.timestamp_ns;
@@ -328,20 +420,27 @@ void HelperClient::Impl::read_loop()
 				// FramePayload stays compact by not repeating
 				// the enum sent in FORMAT.
 				const auto mapped = map_drm_format(view.drm_format);
-				if (!mapped) {
+				if (!mapped || frame.plane_count != 1 || received.fd_count != frame.plane_count) {
 					log_warning("[ipc] helper sent an unknown dmabuf layout 0x%08x",
 						    view.drm_format);
-					received.close_fds();
-					report_error("helper sent an unknown pixel format");
+					reject_frame("helper sent an invalid DMA-BUF frame");
 					return;
 				}
 				view.format = *mapped;
 
-				const uint32_t planes = std::min<uint32_t>(frame.plane_count, 4);
-				if (static_cast<uint32_t>(received.fd_count) < planes) {
-					log_warning("[ipc] helper sent fewer plane fds than declared");
-					received.close_fds();
-					break;
+				const uint32_t planes = frame.plane_count;
+				size_t frame_size = 0;
+				if (!packed_frame_storage_size(view.width, view.height, frame.dmabuf_strides[0],
+							       &frame_size) ||
+				    frame_size > kMaxFrameStorageSize) {
+					reject_frame("helper sent invalid DMA-BUF frame geometry");
+					return;
+				}
+				for (uint32_t p = 0; p < planes; ++p) {
+					if (frame.dmabuf_strides[p] == 0) {
+						reject_frame("helper sent an invalid DMA-BUF stride");
+						return;
+					}
 				}
 				for (uint32_t p = 0; p < planes; ++p) {
 					view.dmabuf_fds[p] = received.fds[p];
@@ -351,34 +450,34 @@ void HelperClient::Impl::read_loop()
 				}
 				view.dmabuf_planes = planes;
 				received.close_fds(); // Any unclaimed leftovers.
+				ScopedFdArray frame_fds{view.dmabuf_fds, planes};
 
 				if (local)
 					local(view);
-				// The import duplicates what it needs internally;
-				// our handles are closed after the callback.
-				for (uint32_t p = 0; p < planes; ++p) {
-					if (view.dmabuf_fds[p] >= 0)
-						::close(view.dmabuf_fds[p]);
-				}
 			} else {
+				if (frame.plane_count != 0 || received.fd_count != 0) {
+					reject_frame("helper attached DMA-BUFs to a shared-memory frame");
+					return;
+				}
 				const auto mapping = shm.load();
-				if (!mapping || frame.shm_slot >= mapping->slot_count)
-					break;
+				if (!mapping || frame.shm_slot >= mapping->slot_count) {
+					reject_frame("helper sent a frame without a valid shared memory pool");
+					return;
+				}
 				const auto mapped = map_drm_format(view.drm_format);
 				if (!mapped) {
 					log_warning("[ipc] helper sent an unknown shm layout 0x%08x", view.drm_format);
-					report_error("helper sent an unknown pixel format");
+					reject_frame("helper sent an unknown pixel format");
 					return;
 				}
 				view.format = *mapped;
-				// Reject declarations that would read past this
-				// slot; acknowledge so the producer's pacing can
-				// continue with the next frame.
-				if (frame.stride == 0 || view.height == 0 ||
-				    static_cast<uint64_t>(frame.stride) * view.height > mapping->slot_size) {
+				size_t frame_size = 0;
+				if (!packed_frame_storage_size(view.width, view.height, frame.stride, &frame_size) ||
+				    frame_size > kMaxFrameStorageSize || frame_size != mapping->slot_size ||
+				    frame.stride != mapping->stride) {
 					log_warning("[ipc] helper frame exceeds shared memory slot bounds");
-					send_message(MessageType::Ack, nullptr, 0, nullptr, 0, nullptr);
-					break;
+					reject_frame("helper frame exceeds shared memory slot bounds");
+					return;
 				}
 				view.stride = frame.stride;
 				view.data = static_cast<uint8_t *>(mapping->map) +
@@ -393,9 +492,9 @@ void HelperClient::Impl::read_loop()
 			break;
 		}
 		case MessageType::ShmPool: {
-			if (received.header.size < sizeof(ShmPoolPayload) || received.fd_count < 1) {
-				received.close_fds();
-				break;
+			if (received.header.size != sizeof(ShmPoolPayload) || received.fd_count != 1) {
+				report_error("helper sent a malformed shared memory pool");
+				return;
 			}
 			ShmPoolPayload pool;
 			memcpy(&pool, received.payload.data(), sizeof(pool));
@@ -405,22 +504,34 @@ void HelperClient::Impl::read_loop()
 			received.fds[0] = -1;
 			received.close_fds();
 
+			if (pool.slot_count == 0 || pool.slot_count > 4 || pool.slot_size == 0 ||
+			    pool.slot_size > kMaxFrameStorageSize || pool.stride == 0 || pool.slot_size < pool.stride ||
+			    pool.slot_size % pool.stride != 0 ||
+			    static_cast<size_t>(pool.slot_count) >
+				    std::numeric_limits<size_t>::max() / pool.slot_size) {
+				log_warning("[ipc] rejecting malformed shared memory pool geometry");
+				report_error("helper sent invalid shared memory pool geometry");
+				return;
+			}
 			mapping->map_size = static_cast<size_t>(pool.slot_count) * pool.slot_size;
 
 			// The peer sizes its memfd to exactly this layout.
 			// Verify before mapping: touching pages past EOF would
 			// raise SIGBUS, and a zero-sized request is invalid.
 			struct stat st = {};
-			if (pool.slot_count == 0 || pool.slot_size == 0 || fstat(mapping->memfd, &st) != 0 ||
+			if (fstat(mapping->memfd, &st) != 0 || st.st_size < 0 ||
 			    static_cast<uint64_t>(st.st_size) < static_cast<uint64_t>(mapping->map_size)) {
 				log_warning("[ipc] rejecting malformed or undersized shared memory pool");
-				break;
+				report_error("helper sent an undersized shared memory pool");
+				return;
 			}
 
 			mapping->map = mmap(nullptr, mapping->map_size, PROT_READ, MAP_SHARED, mapping->memfd, 0);
 			if (mapping->map == MAP_FAILED) {
+				mapping->map = nullptr;
 				log_warning("[ipc] failed to map shared memory ring");
-				break;
+				report_error("failed to map helper shared memory ring");
+				return;
 			}
 			mapping->slot_count = pool.slot_count;
 			mapping->slot_size = pool.slot_size;
@@ -431,27 +542,29 @@ void HelperClient::Impl::read_loop()
 			break;
 		}
 		case MessageType::Error: {
-			std::string text("helper reported an error");
-			if (received.header.size >= sizeof(ErrorPayload)) {
-				ErrorPayload payload;
-				memcpy(&payload, received.payload.data(), sizeof(payload));
-				const size_t offset = sizeof(payload);
-				const size_t available =
-					std::min<size_t>(payload.message_length, received.header.size - offset);
-				text.assign(reinterpret_cast<const char *>(received.payload.data()) + offset,
-					    available);
+			std::string text;
+			if (!decode_error_payload(received, text)) {
+				report_error("helper sent a malformed error message");
+				return;
 			}
 			log_warning("[ipc] helper error: %s", text.c_str());
 			report_error(text);
 			return;
 		}
+		case MessageType::Format: {
+			FormatPayload format;
+			if (!decode_format_payload(received, &format)) {
+				report_error("helper sent a malformed format description");
+				return;
+			}
+			break;
+		}
 		case MessageType::Welcome:
-		case MessageType::Format:
-			// Handshake messages are consumed by start(); late
-			// copies are ignored.
-			break;
+			report_error("helper sent an unexpected welcome message");
+			return;
 		default:
-			break;
+			report_error("helper sent an unknown message type");
+			return;
 		}
 	}
 }
@@ -475,6 +588,7 @@ bool HelperClient::start(const CaptureSettings &settings, FrameCallback on_frame
 	};
 
 	stop();
+	impl_ = std::make_shared<Impl>();
 
 	const auto binary = helper_binary_path();
 	if (!binary.has_value())
@@ -489,53 +603,38 @@ bool HelperClient::start(const CaptureSettings &settings, FrameCallback on_frame
 	if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) != 0)
 		return fail("socketpair failed: " + errno_text());
 
-	// The child's end must survive exec: drop CLOEXEC after fork (the
-	// parent's end keeps it).
-	int child_fd = pair[1];
-
-	pid_t pid = fork();
-	if (pid < 0) {
-		const std::string reason = "fork failed: " + errno_text();
+	// Use posix_spawn rather than running C++ or libc code in a forked
+	// child of multithreaded OBS. The helper receives one dedicated socket;
+	// it closes every other inherited descriptor immediately at startup.
+	const int child_fd = pair[1];
+	const int child_target_fd = child_fd == 3 ? 4 : 3;
+	posix_spawn_file_actions_t actions;
+	int spawn_error = posix_spawn_file_actions_init(&actions);
+	if (spawn_error != 0) {
 		close(pair[0]);
 		close(pair[1]);
-		return fail(reason);
+		return fail(std::string("cannot initialize helper spawn actions: ") + strerror(spawn_error));
+	}
+	spawn_error = posix_spawn_file_actions_addclose(&actions, pair[0]);
+	if (spawn_error == 0)
+		spawn_error = posix_spawn_file_actions_adddup2(&actions, child_fd, child_target_fd);
+	if (spawn_error != 0) {
+		posix_spawn_file_actions_destroy(&actions);
+		close(pair[0]);
+		close(pair[1]);
+		return fail(std::string("cannot configure helper spawn actions: ") + strerror(spawn_error));
 	}
 
-	if (pid == 0) {
-		// Child: sanitize inherited state and exec the helper.
-		//
-		// Deliberately NO PR_SET_PDEATHSIG here: it fires when the
-		// forking THREAD exits, which happens routinely right after
-		// the start attempt commits. Orphan detection instead rides
-		// on the socket - when OBS dies, its end closes and the
-		// helper's control read fails, ending the process.
-
-#ifdef __linux__
-		// Move the socket out of the way, then drop every other
-		// inherited descriptor: the helper must not keep references
-		// to OBS's Wayland, PipeWire, or GPU handles after exec.
-		const int transferred = fcntl(child_fd, F_DUPFD, 3);
-		if (transferred >= 0) {
-			close(child_fd);
-			child_fd = transferred;
-			close_range(3, static_cast<unsigned int>(transferred) - 1, 0);
-			close_range(static_cast<unsigned int>(transferred) + 1, ~0U, 0);
-		}
-#endif
-
-		const int flags = fcntl(child_fd, F_GETFD);
-		if (flags >= 0)
-			fcntl(child_fd, F_SETFD, flags & ~FD_CLOEXEC);
-
-		char fd_argument[32];
-		snprintf(fd_argument, sizeof(fd_argument), "--socket=%d", child_fd);
-		char argument_0[512];
-		strncpy(argument_0, binary->c_str(), sizeof(argument_0) - 1);
-		argument_0[sizeof(argument_0) - 1] = '\0';
-
-		char *const argv[] = {argument_0, fd_argument, nullptr};
-		execv(binary->c_str(), argv);
-		_exit(127);
+	char fd_argument[32];
+	snprintf(fd_argument, sizeof(fd_argument), "--socket=%d", child_target_fd);
+	char *const argv[] = {const_cast<char *>(binary->c_str()), fd_argument, nullptr};
+	pid_t pid = -1;
+	spawn_error = posix_spawn(&pid, binary->c_str(), &actions, nullptr, argv, environ);
+	posix_spawn_file_actions_destroy(&actions);
+	if (spawn_error != 0) {
+		close(pair[0]);
+		close(pair[1]);
+		return fail(std::string("posix_spawn failed: ") + strerror(spawn_error));
 	}
 
 	close(pair[1]);
@@ -548,71 +647,57 @@ bool HelperClient::start(const CaptureSettings &settings, FrameCallback on_frame
 		impl_->on_frame = std::move(on_frame);
 		impl_->on_error = std::move(on_error);
 		impl_->error_reported = false;
-		impl_->running = true;
 	}
 	// The reader thread must not exist yet: it would compete with the
 	// blocking handshake below for the handshake packets.
 
 	// ---- Handshake ----
 	ReceivedMessage reply;
-	if (!recv_message(impl_->socket_fd, reply, true, kHandshakeTimeoutMs, error_out))
-		return fail(*error_out);
-	if (static_cast<MessageType>(reply.header.type) != MessageType::Welcome)
+	std::string receive_error;
+	if (!recv_message(impl_->socket_fd, reply, true, kHandshakeTimeoutMs, &receive_error))
+		return fail(receive_error);
+	if (static_cast<MessageType>(reply.header.type) != MessageType::Welcome || reply.header.size != 0 ||
+	    reply.fd_count != 0)
 		return fail("unexpected first message from helper");
 	log_info("[ipc] helper %d greeted", static_cast<int>(pid));
 
 	// ---- Start request ----
-	std::vector<uint8_t> payload(sizeof(StartPayload));
-	StartPayload request;
-	request.cursor_embedded = settings.cursor == CursorMode::Embedded ? 1 : 0;
-	request.allow_dmabuf = settings.allow_dmabuf ? 1 : 0;
-	request.output_name_length = static_cast<uint32_t>(settings.output_name.size());
-
-	payload.resize(sizeof(request) + settings.output_name.size());
-	memcpy(payload.data(), &request, sizeof(request));
-	if (!settings.output_name.empty())
-		memcpy(payload.data() + sizeof(request), settings.output_name.data(), settings.output_name.size());
-
-	const auto append_modifiers = [&payload](const std::vector<uint64_t> &modifiers) {
-		uint32_t count = static_cast<uint32_t>(modifiers.size());
-		size_t at = payload.size();
-		payload.resize(at + sizeof(count) + modifiers.size() * sizeof(uint64_t));
-		memcpy(payload.data() + at, &count, sizeof(count));
-		at += sizeof(count);
-		if (!modifiers.empty())
-			memcpy(payload.data() + at, modifiers.data(), modifiers.size() * sizeof(uint64_t));
-	};
-	append_modifiers(settings.bgrx_modifiers);
-	append_modifiers(settings.bgra_modifiers);
-	append_modifiers(settings.rgba_modifiers);
-	append_modifiers(settings.xrgb210_modifiers);
-	append_modifiers(settings.xbgr210_modifiers);
-
-	if (!impl_->send_message(MessageType::Start, payload.data(), payload.size(), nullptr, 0, error_out))
-		return fail(*error_out);
+	std::vector<uint8_t> payload;
+	std::string send_error;
+	if (!encode_start_payload(settings, payload, &send_error))
+		return fail(send_error);
+	if (!impl_->send_message(MessageType::Start, payload.data(), payload.size(), nullptr, 0, &send_error))
+		return fail(send_error);
 
 	// ---- Format reply (SHM pools arrive through the reader thread) ----
-	reply = ReceivedMessage{};
-	if (!recv_message(impl_->socket_fd, reply, true, kHandshakeTimeoutMs, error_out))
-		return fail(*error_out);
+	reply.close_fds();
+	reply.header = {};
+	reply.payload.clear();
+	receive_error.clear();
+	if (!recv_message(impl_->socket_fd, reply, true, kHandshakeTimeoutMs, &receive_error))
+		return fail(receive_error);
 	if (static_cast<MessageType>(reply.header.type) == MessageType::Error) {
-		std::string text("helper refused the capture");
-		if (reply.header.size >= sizeof(ErrorPayload)) {
-			ErrorPayload payload;
-			memcpy(&payload, reply.payload.data(), sizeof(payload));
-			const size_t available =
-				std::min<size_t>(payload.message_length, reply.header.size - sizeof(payload));
-			text.assign(reinterpret_cast<const char *>(reply.payload.data()) + sizeof(payload), available);
-		}
+		if (reply.fd_count != 0)
+			return fail("helper attached file descriptors to its error response");
+		std::string text;
+		if (!decode_error_payload(reply, text))
+			return fail("helper sent a malformed error response");
 		return fail(text);
 	}
+	FormatPayload format;
 	if (static_cast<MessageType>(reply.header.type) != MessageType::Format ||
-	    reply.header.size < sizeof(FormatPayload))
+	    !decode_format_payload(reply, &format))
 		return fail("helper sent no format description");
 
 	// Handshake complete - now frames (and any late errors) flow through
 	// the dedicated reader thread.
-	impl_->reader = std::thread([impl = impl_]() { impl->read_loop(); });
+	impl_->reader_done.store(false, std::memory_order_release);
+	try {
+		impl_->reader = std::thread([impl = impl_]() { impl->read_loop(); });
+	} catch (const std::system_error &exception) {
+		impl_->reader_done.store(true, std::memory_order_release);
+		return fail(std::string("could not start helper frame reader: ") + exception.what());
+	}
 
 	log_info("[ipc] helper %d capturing '%s'", static_cast<int>(impl_->child_pid), settings.output_name.c_str());
 	return true;
@@ -623,81 +708,104 @@ void HelperClient::stop()
 	if (!impl_)
 		return;
 
-	const int socket_fd = impl_->socket_fd;
-	bool drained = false;
+	auto impl = std::move(impl_);
+	const int socket_fd = impl->socket_fd;
+	bool child_exited = false;
 
 	if (socket_fd >= 0) {
-		// Ask the helper to end the capture and exit. Waiting for its
-		// EOF lets it drain PipeWire and return held buffers BEFORE we
-		// tear anything down; killing early can leave an import stuck
-		// on a buffer whose producer just vanished.
-		impl_->send_message(MessageType::Stop, nullptr, 0, nullptr, 0, nullptr);
-		impl_->send_message(MessageType::Shutdown, nullptr, 0, nullptr, 0, nullptr);
+		// Keep the reader as the socket's sole receiver: it must consume
+		// pending frames and ACK them before the helper can return its held
+		// PipeWire buffer and exit.
+		impl->send_message(MessageType::Stop, nullptr, 0, nullptr, 0, nullptr);
+		impl->send_message(MessageType::Shutdown, nullptr, 0, nullptr, 0, nullptr);
+	}
 
-		constexpr auto kDrainTimeout = std::chrono::milliseconds(3000);
-		const auto deadline = std::chrono::steady_clock::now() + kDrainTimeout;
-		struct pollfd pfd = {.fd = socket_fd, .events = POLLIN, .revents = 0};
+	if (impl->child_pid > 0) {
+		int status = 0;
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
 		while (std::chrono::steady_clock::now() < deadline) {
-			const int ready = poll(&pfd, 1, 50);
-			if (ready < 0) {
+			const pid_t done = waitpid(impl->child_pid, &status, WNOHANG);
+			if (done == impl->child_pid) {
+				child_exited = true;
+				break;
+			}
+			if (done < 0) {
 				if (errno == EINTR)
 					continue;
+				child_exited = errno == ECHILD;
 				break;
 			}
-			if (ready > 0) {
-				char sink[64];
-				const ssize_t n = recv(socket_fd, sink, sizeof(sink), MSG_DONTWAIT);
-				if (n == 0) {
-					drained = true;
-					break;
-				}
-				continue; // Stray bytes; keep waiting for EOF.
-			}
-		}
-		shutdown(socket_fd, SHUT_RDWR); // Unblock the reader regardless.
-	}
-
-	if (impl_->reader.joinable()) {
-		if (drained) {
-			impl_->reader.join();
-		} else {
-			// The reader may be parked inside a driver call that
-			// never returns; joining would hang the host. Detach
-			// instead - shared ownership keeps its state valid,
-			// and cleared callbacks make it harmless.
-			log_warning("[ipc] helper did not drain in time; detaching reader");
-			impl_->reader.detach();
-		}
-	}
-
-	if (impl_->child_pid > 0) {
-		int status = 0;
-		// Grace period, then force.
-		for (int attempt = 0; attempt < 50; ++attempt) {
-			const pid_t done = waitpid(impl_->child_pid, &status, WNOHANG);
-			if (done == impl_->child_pid || done < 0)
-				break;
 			usleep(20 * 1000);
 		}
-		kill(impl_->child_pid, SIGKILL);
-		waitpid(impl_->child_pid, &status, 0);
-		impl_->child_pid = -1;
+		if (!child_exited) {
+			// A non-responsive helper must not hang OBS shutdown forever.
+			// Only signal a PID that waitpid has not already reaped.
+			if (kill(impl->child_pid, SIGKILL) < 0 && errno != ESRCH)
+				log_warning("[ipc] failed to terminate helper %d", static_cast<int>(impl->child_pid));
+			const auto kill_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+			while (std::chrono::steady_clock::now() < kill_deadline) {
+				const pid_t done = waitpid(impl->child_pid, &status, WNOHANG);
+				if (done == impl->child_pid || (done < 0 && errno == ECHILD)) {
+					child_exited = true;
+					break;
+				}
+				if (done < 0 && errno != EINTR)
+					break;
+				usleep(20 * 1000);
+			}
+			if (!child_exited) {
+				// Reap asynchronously if the kernel has not completed
+				// SIGKILL yet (for example, while a driver call unwinds).
+				const pid_t child = impl->child_pid;
+				try {
+					std::thread([child]() {
+						int child_status = 0;
+						while (waitpid(child, &child_status, 0) < 0 && errno == EINTR) {
+						}
+					}).detach();
+				} catch (const std::system_error &) {
+					log_warning("[ipc] could not start the helper reaper thread");
+				}
+			}
+		}
+		impl->child_pid = -1;
+	}
+
+	if (!child_exited && socket_fd >= 0)
+		shutdown(socket_fd, SHUT_RDWR);
+
+	bool reader_detached = false;
+	if (impl->reader.joinable()) {
+		const auto reader_deadline =
+			std::chrono::steady_clock::now() +
+			(child_exited ? std::chrono::milliseconds(1000) : std::chrono::milliseconds(100));
+		while (!impl->reader_done.load(std::memory_order_acquire) &&
+		       std::chrono::steady_clock::now() < reader_deadline)
+			usleep(10 * 1000);
+		if (impl->reader_done.load(std::memory_order_acquire)) {
+			impl->reader.join();
+		} else {
+			// Keep the socket and Impl alive through the reader's shared
+			// ownership. Source callbacks are separately lifetime-gated.
+			log_warning("[ipc] helper reader did not stop in time; detaching it");
+			impl->reader.detach();
+			reader_detached = true;
+		}
 	}
 
 	// Drop our reference to the shm ring; a detached reader keeps its
 	// own copy alive until it exits, so nothing it touches can dangle.
-	impl_->shm.store(nullptr);
+	impl->shm.store(nullptr);
 
-	if (impl_->socket_fd >= 0) {
-		close(impl_->socket_fd);
-		impl_->socket_fd = -1;
+	if (!reader_detached && impl->socket_fd >= 0) {
+		close(impl->socket_fd);
+		impl->socket_fd = -1;
 	}
 
-	std::scoped_lock lock(impl_->state_mutex);
-	impl_->on_frame = nullptr;
-	impl_->on_error = nullptr;
-	impl_->error_reported = false;
-	impl_->running = false;
+	std::scoped_lock lock(impl->state_mutex);
+	impl->on_frame = nullptr;
+	impl->on_error = nullptr;
+	impl->error_reported = false;
 }
 
 } // namespace obskwin::ipc

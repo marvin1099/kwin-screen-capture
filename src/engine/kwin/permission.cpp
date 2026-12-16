@@ -32,6 +32,7 @@
 
 namespace obskwin {
 
+std::mutex KwinPermission::ensure_mutex_;
 bool KwinPermission::initialized_ = false;
 KwinPermission::Status KwinPermission::cached_status_ = KwinPermission::Status::Failed;
 
@@ -250,14 +251,15 @@ bool atomic_write(const std::filesystem::path &target, const std::string &conten
 
 KwinPermission::Status KwinPermission::ensure()
 {
+	std::scoped_lock lock(ensure_mutex_);
 	if (initialized_)
 		return cached_status_;
-	initialized_ = true;
 	cached_status_ = Status::Failed;
 
 	if (permission_checks_disabled()) {
 		log_info("[kwin-permission] KWin permission checks are deactivated");
 		cached_status_ = Status::Granted;
+		initialized_ = true;
 		return cached_status_;
 	}
 
@@ -270,6 +272,7 @@ KwinPermission::Status KwinPermission::ensure()
 		if (find_matching_exec(candidate, exec_path) && grants_screencast(candidate)) {
 			log_info("[kwin-permission] using system entry %s", candidate.c_str());
 			cached_status_ = Status::Granted;
+			initialized_ = true;
 			return cached_status_;
 		}
 	}
@@ -313,6 +316,7 @@ KwinPermission::Status KwinPermission::ensure()
 	if (have_own_entry) {
 		log_info("[kwin-permission] reusing existing entry for this executable");
 		cached_status_ = Status::Granted;
+		initialized_ = true;
 		return cached_status_;
 	}
 
@@ -324,6 +328,7 @@ KwinPermission::Status KwinPermission::ensure()
 	std::this_thread::sleep_for(kCompositorPickupDelay);
 
 	cached_status_ = Status::CreatedTempEntry;
+	initialized_ = true;
 	return cached_status_;
 }
 

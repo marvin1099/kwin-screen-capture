@@ -10,9 +10,11 @@ cmake_minimum_required(VERSION 3.28)
 
 project(
   obs-kwin-capture
-  VERSION 0.1.0
+  VERSION 0.1.1
   DESCRIPTION "Direct KWin screen capture source for OBS Studio on Wayland"
   LANGUAGES C CXX)
+
+include(CTest)
 
 set(PROJECT_FQDN "org.codeberg.marvin1099.obskwin")
 
@@ -68,8 +70,8 @@ message(STATUS "wayland-scanner: ${WAYLAND_SCANNER_EXE}")
 # ---------------------------------------------------------------------------
 # Wayland protocol code generation
 #
-# The KDE protocol XMLs are vendored under src/wayland/protocols (see
-# src/wayland/protocols/COPYING.LIB-vendored-protocols for their license).
+# The KDE protocol XMLs are vendored under src/wayland/protocols; the XMLs
+# carry LGPL-2.1-or-later and MIT-CMU notices.
 # ---------------------------------------------------------------------------
 set(PROTOCOL_XML_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/wayland/protocols")
 set(PROTOCOL_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/wayland")
@@ -173,6 +175,20 @@ add_executable(obs-kwin-capture-helper src/helper/helper-main.cpp)
 target_link_libraries(obs-kwin-capture-helper PRIVATE obskwin_engine)
 set_target_properties(obs-kwin-capture-helper PROPERTIES C_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 
+if(BUILD_TESTING)
+  add_executable(obskwin-frame-memory-test tests/frame-memory-test.cpp)
+  target_include_directories(
+    obskwin-frame-memory-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
+                                     "${CMAKE_CURRENT_SOURCE_DIR}/src/engine")
+  add_test(NAME frame-memory COMMAND obskwin-frame-memory-test)
+
+  add_executable(obskwin-ipc-boundaries-test tests/ipc-boundaries-test.cpp)
+  target_include_directories(
+    obskwin-ipc-boundaries-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
+                                        "${CMAKE_CURRENT_SOURCE_DIR}/src/engine")
+  add_test(NAME ipc-boundaries COMMAND obskwin-ipc-boundaries-test)
+endif()
+
 # ---------------------------------------------------------------------------
 # Install layout matching OBS' user-plugin directory structure:
 #   <prefix>/bin/64bit/obs-kwin-capture.so
@@ -184,12 +200,19 @@ set_target_properties(obs-kwin-capture-helper PROPERTIES C_VISIBILITY_PRESET hid
 install(TARGETS ${PROJECT_NAME} LIBRARY DESTINATION bin/64bit)
 install(TARGETS obs-kwin-capture-helper RUNTIME DESTINATION bin/64bit)
 install(DIRECTORY data/ DESTINATION data)
+install(
+  FILES
+    LICENSE
+    COPYING.GPL-2.0-or-later
+    src/wayland/protocols/COPYING.LIB-vendored-protocols
+    src/wayland/protocols/COPYING.MIT-CMU-vendored-protocols
+  DESTINATION "share/licenses/${PROJECT_NAME}")
 
 add_custom_target(
   install-user
   COMMAND "${CMAKE_COMMAND}" --install "${CMAKE_BINARY_DIR}" --prefix
           "$ENV{HOME}/.config/obs-studio/plugins/${PROJECT_NAME}"
-  DEPENDS ${PROJECT_NAME}
+  DEPENDS ${PROJECT_NAME} obs-kwin-capture-helper
   COMMENT "Installing plugin to ~/.config/obs-studio/plugins/${PROJECT_NAME}")
 
 # ---------------------------------------------------------------------------

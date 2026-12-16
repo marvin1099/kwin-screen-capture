@@ -1,0 +1,49 @@
+name: Linux CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-test-package:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: pacman -Syu --noconfirm git cmake ninja pkgconf obs-studio pipewire wayland
+
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DOBSKWIN_WARNINGS_AS_ERRORS=ON
+
+      - name: Build
+        run: cmake --build build --parallel 2
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Package and verify release archive
+        run: |
+          cmake --build build --target archive
+          archive="$(find build/dist -maxdepth 1 -name 'kwin-screen-capture-*-linux-x86_64.tar.gz' -print -quit)"
+          test -n "$archive"
+          (cd build/dist && sha256sum --check "$(basename "${archive}").sha256")
+          tar -tzf "$archive" | grep -Fx 'obs-kwin-capture/bin/64bit/obs-kwin-capture.so'
+          tar -tzf "$archive" | grep -Fx 'obs-kwin-capture/bin/64bit/obs-kwin-capture-helper'
+          tar -tzf "$archive" | grep -Fx 'obs-kwin-capture/share/licenses/obs-kwin-capture/LICENSE'
+          tar -tzf "$archive" | grep -Fx 'obs-kwin-capture/share/licenses/obs-kwin-capture/COPYING.GPL-2.0-or-later'
+          tar -tzf "$archive" | grep -Fx 'obs-kwin-capture/share/licenses/obs-kwin-capture/COPYING.LIB-vendored-protocols'
+          tar -tzf "$archive" | grep -Fx 'obs-kwin-capture/share/licenses/obs-kwin-capture/COPYING.MIT-CMU-vendored-protocols'
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-release-archive
+          path: |
+            build/dist/*.tar.gz
+            build/dist/*.tar.gz.sha256

@@ -20,6 +20,7 @@
 #pragma once
 
 #include <filesystem>
+#include <mutex>
 #include <optional>
 #include <string>
 
@@ -58,18 +59,18 @@ public:
 	/**
 	 * @brief Ensure this executable is permitted to use the KWin protocol.
 	 *
-	 * Idempotent: repeated calls reuse the outcome of the first call for the
-	 * lifetime of the process. May block briefly (~3s) the very first time a
-	 * temporary entry has to be created, giving the compositor time to pick
-	 * it up.
+	 * Successful setup is cached. Transient failures are retried on later
+	 * calls. The first creation may briefly wait for KWin to notice the entry;
+	 * callers must not invoke this from synchronous UI/property callbacks.
 	 *
 	 * @return The resulting status; logs diagnostics on failure paths.
 	 */
 	static Status ensure();
 
 private:
-	static bool initialized_;     ///< ensure() ran at least once.
-	static Status cached_status_; ///< Cached result of ensure().
+	static std::mutex ensure_mutex_; ///< Serializes process-wide initialization.
+	static bool initialized_;        ///< A successful/disabled check was cached.
+	static Status cached_status_;    ///< Cached successful result of ensure().
 
 	static std::filesystem::path home_directory();
 	static std::filesystem::path user_applications_dir();

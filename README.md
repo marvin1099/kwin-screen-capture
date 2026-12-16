@@ -68,9 +68,9 @@ The archive contains the plugin and its helper binary; no build step needed.
 - Outputs ordered by KDE's user-visible arrangement (`kde_output_order_v1`)
 - Automatic retry when the compositor ends a stream
 - First-class support for KWin's interface permission system
-- 10-bit ready: offers and can import `XRGB2101010`/`XBGR2101010`; used
-  automatically once KWin streams HDR content (KWin 6.7 still streams
-  8-bit even with an output in PQ)
+- 10-bit formats are plumbed through the capture/import path, but HDR is
+  not currently verified: tested KWin 6.7 sessions negotiate 8-bit formats
+  even on PQ outputs
 
 ## Requirements
 
@@ -78,6 +78,8 @@ The archive contains the plugin and its helper binary; no build step needed.
 - OBS Studio 28+ (libobs), tested against 32.x
 - PipeWire 0.3.49+
 - wayland-client 1.20+
+- A working Wayland session; capture uses KWin's private protocol directly,
+  not xdg-desktop-portal
 
 ## Building (Arch)
 
@@ -102,7 +104,11 @@ Resulting layout:
 ├── bin/64bit/
 │   ├── obs-kwin-capture.so
 │   └── obs-kwin-capture-helper
-└── data/locale/en-US.ini
+├── data/locale/en-US.ini
+└── share/licenses/obs-kwin-capture/
+    ├── LICENSE
+    ├── COPYING.GPL-2.0-or-later
+    └── vendored protocol license notices
 ```
 
 Then restart OBS and add the source **"KWin Screen Capture"**.
@@ -134,14 +140,15 @@ KWin only offers `zkde_screencast_unstable_v1` to applications that present a
 binary. The plugin handles this automatically:
 
 1. If a matching system-wide entry for the plugin exists
-   (`org.codeberg.marvin1099.obskwin.desktop`, shipped by distributions
+   (`org.codeberg.marvin1099.obskwin.kwin.desktop`, shipped by distributions
    packaging it), it is used as-is.
-2. Otherwise the plugin maintains its own dedicated entry file under
-   `$XDG_DATA_HOME/applications/` pointing at the running OBS binary.
+2. Otherwise the process maintains its own dedicated entry under
+   `$XDG_DATA_HOME/applications/` pointing at its executable (OBS in direct
+   mode, the helper executable in helper mode).
    Existing `.desktop` files (of OBS or any other application) are never
    modified or shadowed, so user and administrator customizations stay
-   intact. The very first capture after a fresh entry may be delayed ~3
-   seconds while KWin picks up the new file; stale entries from removed
+   intact. The first capture after a fresh entry may be delayed ~3 seconds
+   while KWin picks up the new file; stale entries from removed
    binaries are pruned automatically.
 
 To disable these checks completely (not recommended):
@@ -165,7 +172,9 @@ src/
     ├── log.hpp                Logging seam into libobs
     ├── capture-session.*      Orchestrates permission + Wayland + PipeWire
     ├── ipc/
-    │   ├── protocol.*         Wire protocol between plugin and helper
+    │   ├── protocol.hpp       Wire protocol between plugin and helper
+    │   ├── start-payload.hpp  Bounded IPC start payload encoder/decoder
+    │   ├── frame-memory.hpp   Validated frame staging/copy seam
     │   └── helper-client.*    Socket transport, spawn/reap, frame pump
     ├── kwin/
     │   ├── permission.*       .desktop-file permission management
@@ -183,16 +192,17 @@ Wayland protocol marshalling code is generated at build time with
 | --- | --- | --- |
 | `KWIN_WAYLAND_NO_PERMISSION_CHECKS` | `1` | Disables KWin's interface permission checks entirely (see above; not recommended). |
 | `OBSKWIN_TRANSPORT` | `shm` | Forces shared-memory frames, disables DMA-BUF import. |
-| | `linear` | Restricts DMA-BUF negotiation to linear layouts. |
+| | `linear` | Restricts DMA-BUF negotiation to explicit linear modifier `0`. |
 | | unset / `auto` | Default: whatever the device reports. |
 
 ## Limitations & roadmap
 
 - Window and region capture (`stream_window`, `stream_region`) are natural
   next steps; the engine already speaks the required protocol version.
-- HDR/10-bit pixels are fully plumbed on the OBS side, but KWin 6.7
-  publishes only 8-bit (`BGRx`/`BGRA`) screencast formats even when an
-  output runs in PQ; the plugin upgrades automatically once that changes.
+- HDR/10-bit import is not currently verified. Tested KWin 6.7 publishes
+  only 8-bit (`BGRx`/`BGRA`) screencast formats even when an output runs in
+  PQ; the plugin offers packed 10-bit formats if KWin negotiates them, but
+  capture color handling may still need work.
   An SDR capture in a Rec. 2100 PQ canvas looks slightly dimmer because
   SDR content is tone-mapped at the configured SDR white level.
 - The private protocol may change across KWin releases without notice; the
@@ -211,7 +221,9 @@ or wlrobs.
 - This project is licensed under **AGPL-3.0-only** (see `LICENSE`).
 - `src/plugin-support.h` / `src/plugin-support.c.in` are derived from
   obs-plugintemplate and remain **GPL-2.0-or-later**, which is compatible via
-  its "or later" clause.
-- `src/wayland/protocols/*.xml` are vendored from KDE's
-  plasma-wayland-protocols and remain **LGPL-2.1-or-later**
-  (see `COPYING.LIB-vendored-protocols` there).
+  its "or later" clause and AGPLv3's compatibility with GPLv3.
+- `zkde-screencast-unstable-v1.xml` is **LGPL-2.1-or-later**; generated
+  protocol marshalling code is covered by the same notice.
+- `kde-output-order-v1.xml` is **MIT-CMU** (Copyright 2022 Xaver Hugl).
+- The full AGPL, GPL, LGPL, and MIT-CMU notices are installed under
+  `share/licenses/obs-kwin-capture/` and included in release archives.

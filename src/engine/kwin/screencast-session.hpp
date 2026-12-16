@@ -57,7 +57,7 @@ public:
 	 * @param setup_permissions Run the .desktop permission helper first.
 	 * @return true on success; false if no Wayland display is reachable.
 	 */
-	bool connect_to_compositor(bool setup_permissions);
+	bool connect_to_compositor(bool setup_permissions, uint32_t sync_timeout_ms = 3000);
 
 	/// Whether the compositor advertises KWin's screencast extension.
 	bool kwin_detected() const;

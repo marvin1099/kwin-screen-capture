@@ -41,8 +41,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
+#include <limits>
 #include <mutex>
+#include <optional>
+#include <sys/resource.h>
 #include <sys/mman.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -53,7 +57,9 @@
 #include <vector>
 
 #include "../engine/capture-session.hpp"
+#include "../engine/ipc/frame-memory.hpp"
 #include "../engine/ipc/protocol.hpp"
+#include "../engine/ipc/start-payload.hpp"
 #include "../engine/log.hpp"
 
 namespace {
@@ -64,10 +70,60 @@ constexpr uint32_t kShmRingSlots = 4;
 
 int g_socket = -1;
 
+/// Close descriptors inherited from the multithreaded OBS host. This runs
+/// immediately after exec, before the helper starts any threads or opens
+/// graphics/Wayland resources, so directory enumeration has no fork-safety
+/// or concurrent-open race.
+bool sanitize_inherited_descriptors(int keep_fd)
+{
+	DIR *directory = opendir("/proc/self/fd");
+	if (directory) {
+		const int directory_fd = dirfd(directory);
+		bool read_ok = true;
+		for (;;) {
+			errno = 0;
+			const struct dirent *entry = readdir(directory);
+			if (!entry) {
+				read_ok = errno == 0;
+				break;
+			}
+			char *end = nullptr;
+			errno = 0;
+			const long parsed = strtol(entry->d_name, &end, 10);
+			if (errno != 0 || end == entry->d_name || *end != '\0' || parsed < 3 ||
+			    parsed > std::numeric_limits<int>::max())
+				continue;
+			const int fd = static_cast<int>(parsed);
+			if (fd != keep_fd && fd != directory_fd)
+				close(fd);
+		}
+		closedir(directory);
+		return read_ok;
+	}
+
+	struct rlimit limit = {};
+	if (getrlimit(RLIMIT_NOFILE, &limit) != 0)
+		return false;
+	rlim_t maximum = limit.rlim_cur;
+	if (maximum == RLIM_INFINITY) {
+		const long open_max = sysconf(_SC_OPEN_MAX);
+		if (open_max <= 0)
+			return false;
+		maximum = static_cast<rlim_t>(open_max);
+	}
+	if (maximum <= static_cast<rlim_t>(keep_fd))
+		return false;
+	for (rlim_t fd = 3; fd < maximum && fd <= static_cast<rlim_t>(std::numeric_limits<int>::max()); ++fd) {
+		if (static_cast<int>(fd) != keep_fd)
+			close(static_cast<int>(fd));
+	}
+	return true;
+}
+
 /// Send one packet; returns false on dead connection.
 bool send_message(ipc::MessageType type, const void *payload, size_t size, const int *fds, uint32_t fd_count)
 {
-	if (size > ipc::kMaxMessageSize || fd_count > 4)
+	if (size > ipc::kMaxMessageSize || fd_count > 4 || (size > 0 && !payload) || (fd_count > 0 && !fds))
 		return false;
 	ipc::MessageHeader header;
 	header.type = static_cast<uint32_t>(type);
@@ -94,14 +150,14 @@ bool send_message(ipc::MessageType type, const void *payload, size_t size, const
 		memcpy(CMSG_DATA(cmsg), fds, fd_count * sizeof(int));
 	}
 
-	return sendmsg(g_socket, &message, 0) >= 0;
+	return sendmsg(g_socket, &message, MSG_NOSIGNAL) >= 0;
 }
 
 /// Send an error with a human-readable reason attached.
 void send_error(const char *text)
 {
 	ipc::ErrorPayload notice;
-	notice.message_length = static_cast<uint16_t>(std::min(strlen(text), size_t{UINT16_MAX}));
+	notice.message_length = static_cast<uint16_t>(std::min(strlen(text), ipc::kMaxMessageSize - sizeof(notice)));
 	std::vector<uint8_t> body(sizeof(notice) + notice.message_length);
 	memcpy(body.data(), &notice, sizeof(notice));
 	memcpy(body.data() + sizeof(notice), text, notice.message_length);
@@ -114,7 +170,7 @@ bool recv_message(ipc::MessageHeader &header, std::vector<uint8_t> &payload)
 	uint8_t buffer[sizeof(ipc::MessageHeader) + ipc::kMaxMessageSize];
 	struct iovec iov = {buffer, sizeof(buffer)};
 
-	alignas(struct cmsghdr) uint8_t control[CMSG_SPACE(4 * sizeof(int))];
+	alignas(struct cmsghdr) uint8_t control[CMSG_SPACE(4 * sizeof(int))] = {};
 	struct msghdr message = {};
 	message.msg_iov = &iov;
 	message.msg_iovlen = 1;
@@ -122,9 +178,25 @@ bool recv_message(ipc::MessageHeader &header, std::vector<uint8_t> &payload)
 	message.msg_controllen = sizeof(control);
 
 	const ssize_t received = recvmsg(g_socket, &message, MSG_CMSG_CLOEXEC);
+	bool unexpected_fds = false;
+	for (struct cmsghdr *cmsg = received >= 0 ? CMSG_FIRSTHDR(&message) : nullptr; cmsg;
+	     cmsg = CMSG_NXTHDR(&message, cmsg)) {
+		if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS || cmsg->cmsg_len < CMSG_LEN(0))
+			continue;
+		unexpected_fds = true;
+		uint8_t *data = reinterpret_cast<uint8_t *>(CMSG_DATA(cmsg));
+		const size_t count = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+		for (size_t i = 0; i < count; ++i) {
+			int fd = -1;
+			memcpy(&fd, data + i * sizeof(int), sizeof(int));
+			if (fd >= 0)
+				close(fd);
+		}
+	}
 	if (received <= 0)
 		return false;
-	if ((message.msg_flags & MSG_TRUNC) != 0 || received < static_cast<ssize_t>(sizeof(ipc::MessageHeader)))
+	if (unexpected_fds || (message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) != 0 ||
+	    received < static_cast<ssize_t>(sizeof(ipc::MessageHeader)))
 		return false;
 
 	memcpy(&header, buffer, sizeof(header));
@@ -136,33 +208,28 @@ bool recv_message(ipc::MessageHeader &header, std::vector<uint8_t> &payload)
 	if (header.size > 0)
 		memcpy(payload.data(), buffer + sizeof(header), header.size);
 
-	// Close any ancillary data defensively; the only fd-bearing message
-	// direction is helper -> client, so none should ever appear here.
-	for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&message); cmsg; cmsg = CMSG_NXTHDR(&message, cmsg)) {
-		if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS)
-			continue;
-		uint8_t *data = reinterpret_cast<uint8_t *>(CMSG_DATA(cmsg));
-		const size_t count = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-		for (size_t i = 0; i < count; ++i) {
-			int fd = -1;
-			memcpy(&fd, data + i * sizeof(int), sizeof(int));
-			if (fd >= 0)
-				close(fd);
-		}
-	}
 	return true;
 }
 
 /** Shared-memory staging ring for frames that arrive as raw pointers. */
 class ShmStager {
 public:
+	~ShmStager() { release(); }
+
 	bool configure(uint32_t slot_size)
 	{
 		release();
+		if (slot_size == 0 ||
+		    static_cast<size_t>(slot_size) > std::numeric_limits<size_t>::max() / kShmRingSlots)
+			return false;
 		memfd_ = memfd_create("obskwin-shm-ring", MFD_CLOEXEC);
 		if (memfd_ < 0)
 			return false;
 		map_size_ = static_cast<size_t>(kShmRingSlots) * slot_size;
+		if (map_size_ > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
+			release();
+			return false;
+		}
 		if (ftruncate(memfd_, static_cast<off_t>(map_size_)) != 0) {
 			release();
 			return false;
@@ -179,14 +246,13 @@ public:
 	}
 
 	/// Copy @p view's pixels into the next ring slot; returns its index.
-	uint8_t stage(const VideoFrameView &view)
+	std::optional<uint8_t> stage(const VideoFrameView &view)
 	{
+		if (!map_ || next_slot_ >= kShmRingSlots)
+			return std::nullopt;
 		auto *dst = static_cast<uint8_t *>(map_) + static_cast<size_t>(next_slot_) * slot_size_;
-		const size_t row_bytes = std::min<size_t>(view.stride, slot_size_);
-		const auto *src = static_cast<const uint8_t *>(view.data);
-		for (uint32_t row = 0; row < view.height; ++row)
-			memcpy(dst + static_cast<size_t>(row) * slot_size_,
-			       src + static_cast<size_t>(row) * view.stride, row_bytes);
+		if (!ipc::copy_packed_frame(dst, slot_size_, view))
+			return std::nullopt;
 		const uint8_t slot = next_slot_;
 		next_slot_ = (next_slot_ + 1) % kShmRingSlots;
 		return slot;
@@ -221,9 +287,17 @@ struct CaptureRun {
 	CaptureSession session;
 	ShmStager stager;
 	bool shm_active = false;
+	uint32_t shm_stride = 0;
 	bool format_sent = false;
-	bool stop_requested = false;
-	bool failed = false; ///< Set by the fatal-error callback.
+	uint32_t format_width = 0;
+	uint32_t format_height = 0;
+	uint32_t format_stride = 0;
+	VideoPixelFormat pixel_format = VideoPixelFormat::BGRX;
+	uint32_t drm_format = 0;
+	uint64_t drm_modifier = 0;
+	bool format_is_dmabuf = false;
+	std::atomic<bool> stop_requested{false};
+	std::atomic<bool> failed{false}; ///< Set by the fatal-error callback.
 
 	// Frame pacing: the client acknowledges each frame once its pixels
 	// are safely imported/uploaded. Blocking the producer until then
@@ -237,6 +311,27 @@ struct CaptureRun {
 	bool stopping = false;
 };
 
+void fail_capture(CaptureRun &run, const char *reason)
+{
+	send_error(reason);
+	{
+		std::scoped_lock lock(run.ipc_mutex);
+		run.failed.store(true);
+		run.stop_requested.store(true);
+	}
+	run.ipc_cv.notify_all();
+}
+
+bool begin_frame_ack(CaptureRun &run)
+{
+	std::scoped_lock lock(run.ipc_mutex);
+	if (run.failed.load() || run.stop_requested.load() || run.stopping)
+		return false;
+	run.ack_pending = true;
+	run.ack_received = false;
+	return true;
+}
+
 /**
  * Block until the client consumed the frame just sent.
  *
@@ -246,14 +341,8 @@ struct CaptureRun {
  */
 void wait_frame_ack(CaptureRun &run)
 {
-	{
-		std::lock_guard<std::mutex> lock(run.ipc_mutex);
-		if (run.failed)
-			return;
-		run.ack_received = false;
-		run.ack_pending = true;
-	}
 	bool acked = false;
+	bool timed_out = false;
 	{
 		std::unique_lock<std::mutex> lock(run.ipc_mutex);
 		// Deliberately NOT waking on `stopping`: the frame just sent
@@ -263,55 +352,96 @@ void wait_frame_ack(CaptureRun &run)
 		// always acknowledges consumed frames - even mid-stop, its
 		// reader drains the socket before closing - so waiting here
 		// is bounded and safe.
-		run.ipc_cv.wait_for(lock, std::chrono::milliseconds(1500),
-				    [&run] { return run.ack_received || run.failed; });
-		acked = run.ack_received && !run.failed;
+		const bool completed = run.ipc_cv.wait_for(lock, std::chrono::milliseconds(1500),
+							   [&run] { return run.ack_received || run.failed.load(); });
+		acked = completed && run.ack_received && !run.failed.load();
+		timed_out = !completed && !run.failed.load();
 		run.ack_pending = false;
+		if (acked && run.stopping)
+			run.stop_requested.store(true);
 	}
-	if (!acked && !run.failed) {
+	if (timed_out) {
 		log_warning("[ipc] client stopped acknowledging frames; ending capture");
-		send_error("client stopped acknowledging frames");
-		std::scoped_lock lock(run.ipc_mutex);
-		run.failed = true;
-		run.stop_requested = true;
+		fail_capture(run, "client stopped acknowledging frames");
 	}
 }
+
+bool send_format(CaptureRun &run, const VideoFrameView &view)
+{
+	const bool is_dmabuf = view.dmabuf_planes > 0;
+	const bool changed = !run.format_sent || run.format_width != view.width || run.format_height != view.height ||
+			     run.format_stride != view.stride || run.pixel_format != view.format ||
+			     run.drm_format != view.drm_format || run.drm_modifier != view.drm_modifier ||
+			     run.format_is_dmabuf != is_dmabuf;
+	if (!changed)
+		return true;
+
+	ipc::FormatPayload format;
+	format.width = view.width;
+	format.height = view.height;
+	format.pixel_format = static_cast<uint8_t>(view.format);
+	format.dmabuf_negotiated = is_dmabuf ? 1 : 0;
+	format.drm_format = view.drm_format;
+	format.drm_modifier = view.drm_modifier;
+	if (!send_message(ipc::MessageType::Format, &format, sizeof(format), nullptr, 0))
+		return false;
+
+	run.format_sent = true;
+	run.format_width = view.width;
+	run.format_height = view.height;
+	run.format_stride = view.stride;
+	run.pixel_format = view.format;
+	run.drm_format = view.drm_format;
+	run.drm_modifier = view.drm_modifier;
+	run.format_is_dmabuf = is_dmabuf;
+	return true;
+}
+
 void forward_frame(CaptureRun &run, const VideoFrameView &view)
 {
-	if (!run.format_sent) {
-		run.format_sent = true;
-		ipc::FormatPayload format;
-		format.width = view.width;
-		format.height = view.height;
-		format.pixel_format = static_cast<uint8_t>(view.format);
+	if (run.stop_requested.load() || run.failed.load())
+		return;
 
-		if (view.dmabuf_planes > 0) {
-			format.dmabuf_negotiated = 1;
-			format.drm_format = view.drm_format;
-			format.drm_modifier = view.drm_modifier;
-			send_message(ipc::MessageType::Format, &format, sizeof(format), nullptr, 0);
-			log_info("[ipc] helper stream is dma-buf backed");
-		} else {
-			const uint32_t slot_size = view.stride * view.height;
-			if (!run.stager.configure(slot_size)) {
-				log_error("[ipc] failed to create the shared memory ring");
-				send_message(ipc::MessageType::Error, nullptr, 0, nullptr, 0);
-				return;
-			}
-			run.shm_active = true;
+	size_t required_size = 0;
+	const bool is_dmabuf = view.dmabuf_planes > 0;
+	if (!ipc::packed_frame_storage_size(view.width, view.height, is_dmabuf ? view.dmabuf_strides[0] : view.stride,
+					    &required_size) ||
+	    required_size > ipc::kMaxFrameStorageSize ||
+	    (!is_dmabuf && required_size > std::numeric_limits<uint32_t>::max()) ||
+	    (is_dmabuf && (view.dmabuf_planes != 1 || view.dmabuf_fds[0] < 0))) {
+		fail_capture(run, "invalid shared-memory frame geometry");
+		return;
+	}
 
-			format.drm_format = view.drm_format;
-			format.drm_modifier = view.drm_modifier;
-			send_message(ipc::MessageType::Format, &format, sizeof(format), nullptr, 0);
+	const bool needs_pool = !is_dmabuf && (!run.shm_active || required_size != run.stager.slot_size() ||
+					       view.stride != run.shm_stride);
+	if (needs_pool && !run.stager.configure(static_cast<uint32_t>(required_size))) {
+		fail_capture(run, "failed to create the shared memory ring");
+		return;
+	}
 
-			ipc::ShmPoolPayload pool;
-			pool.slot_count = kShmRingSlots;
-			pool.slot_size = run.stager.slot_size();
-			pool.stride = view.stride;
-			const int memfd = run.stager.memfd();
-			send_message(ipc::MessageType::ShmPool, &pool, sizeof(pool), &memfd, 1);
-			log_info("[ipc] helper stream stages cpu frames through a %u-slot ring", kShmRingSlots);
+	if (!send_format(run, view)) {
+		fail_capture(run, "failed to send the negotiated frame format");
+		return;
+	}
+
+	if (is_dmabuf) {
+		run.stager.release();
+		run.shm_active = false;
+		run.shm_stride = 0;
+	} else if (needs_pool) {
+		run.shm_active = true;
+		run.shm_stride = view.stride;
+		ipc::ShmPoolPayload pool;
+		pool.slot_count = kShmRingSlots;
+		pool.slot_size = run.stager.slot_size();
+		pool.stride = view.stride;
+		const int memfd = run.stager.memfd();
+		if (!send_message(ipc::MessageType::ShmPool, &pool, sizeof(pool), &memfd, 1)) {
+			fail_capture(run, "failed to send the shared memory ring");
+			return;
 		}
+		log_info("[ipc] helper stages cpu frames through a %u-slot ring", kShmRingSlots);
 	}
 
 	ipc::FramePayload frame;
@@ -331,16 +461,26 @@ void forward_frame(CaptureRun &run, const VideoFrameView &view)
 		uint32_t count = 0;
 		for (uint32_t p = 0; p < view.dmabuf_planes && p < 4; ++p) {
 			fds[p] = fcntl(view.dmabuf_fds[p], F_DUPFD_CLOEXEC, 3);
-			if (fds[p] < 0)
-				break;
+			if (fds[p] < 0) {
+				for (uint32_t q = 0; q < count; ++q)
+					close(fds[q]);
+				fail_capture(run, "failed to duplicate a DMA-BUF plane");
+				return;
+			}
 			frame.dmabuf_strides[p] = view.dmabuf_strides[p];
 			frame.dmabuf_offsets[p] = view.dmabuf_offsets[p];
 			count = p + 1;
 		}
 		frame.plane_count = static_cast<uint8_t>(count);
+		if (!begin_frame_ack(run)) {
+			for (uint32_t p = 0; p < count; ++p)
+				close(fds[p]);
+			return;
+		}
 		if (!send_message(ipc::MessageType::Frame, &frame, sizeof(frame), fds, count)) {
 			for (uint32_t p = 0; p < count; ++p)
 				close(fds[p]);
+			fail_capture(run, "failed to send a DMA-BUF frame");
 			return;
 		}
 		for (uint32_t p = 0; p < count; ++p)
@@ -348,9 +488,18 @@ void forward_frame(CaptureRun &run, const VideoFrameView &view)
 		wait_frame_ack(run);
 	} else if (run.shm_active) {
 		frame.is_dmabuf = 0;
-		frame.shm_slot = run.stager.stage(view);
-		if (!send_message(ipc::MessageType::Frame, &frame, sizeof(frame), nullptr, 0))
+		const auto slot = run.stager.stage(view);
+		if (!slot) {
+			fail_capture(run, "shared-memory frame did not fit its ring slot");
 			return;
+		}
+		frame.shm_slot = *slot;
+		if (!begin_frame_ack(run))
+			return;
+		if (!send_message(ipc::MessageType::Frame, &frame, sizeof(frame), nullptr, 0)) {
+			fail_capture(run, "failed to send a shared-memory frame");
+			return;
+		}
 		wait_frame_ack(run);
 	}
 }
@@ -358,56 +507,19 @@ void forward_frame(CaptureRun &run, const VideoFrameView &view)
 /** Execute one capture described by @p payload; true while it ran cleanly. */
 bool run_capture(const std::vector<uint8_t> &payload, CaptureRun &run)
 {
-	if (payload.size() < sizeof(ipc::StartPayload)) {
-		send_message(ipc::MessageType::Error, nullptr, 0, nullptr, 0);
+	std::string parse_error;
+	const auto settings = ipc::decode_start_payload(payload, &parse_error);
+	if (!settings) {
+		send_error(parse_error.c_str());
 		return false;
 	}
-
-	ipc::StartPayload request;
-	memcpy(&request, payload.data(), sizeof(request));
-
-	size_t at = sizeof(request);
-	std::string output_name;
-	if (at + request.output_name_length <= payload.size()) {
-		output_name.assign(reinterpret_cast<const char *>(payload.data()) + at, request.output_name_length);
-		at += request.output_name_length;
-	}
-
-	CaptureSettings settings;
-	settings.output_name = output_name;
-	settings.cursor = request.cursor_embedded ? CursorMode::Embedded : CursorMode::Hidden;
-
-	const auto read_modifiers = [&](std::vector<uint64_t> &into) -> bool {
-		if (at + sizeof(uint32_t) > payload.size())
-			return false;
-		uint32_t count = 0;
-		memcpy(&count, payload.data() + at, sizeof(count));
-		at += sizeof(count);
-		if (count > 256 || at + count * sizeof(uint64_t) > payload.size())
-			return false;
-		into.resize(count);
-		if (count > 0)
-			memcpy(into.data(), payload.data() + at, count * sizeof(uint64_t));
-		at += count * sizeof(uint64_t);
-		return true;
-	};
-
-	if (!read_modifiers(settings.bgrx_modifiers) || !read_modifiers(settings.bgra_modifiers) ||
-	    !read_modifiers(settings.rgba_modifiers) || !read_modifiers(settings.xrgb210_modifiers) ||
-	    !read_modifiers(settings.xbgr210_modifiers)) {
-		send_message(ipc::MessageType::Error, nullptr, 0, nullptr, 0);
-		return false;
-	}
-	settings.allow_dmabuf = request.allow_dmabuf != 0;
 
 	std::string error;
 	const bool ok = run.session.start(
-		settings, [&run](const VideoFrameView &view) { forward_frame(run, view); },
+		*settings, [&run](const VideoFrameView &view) { forward_frame(run, view); },
 		[&run](const std::string &message) {
 			log_warning("[ipc] capture error in helper: %s", message.c_str());
-			send_error(message.c_str());
-			run.stop_requested = true;
-			run.failed = true;
+			fail_capture(run, message.c_str());
 		},
 		&error);
 
@@ -417,7 +529,8 @@ bool run_capture(const std::vector<uint8_t> &payload, CaptureRun &run)
 	}
 
 	log_info("[ipc] helper capture started");
-	while (!run.stop_requested) {
+	bool control_lost = false;
+	while (!run.stop_requested.load()) {
 		// Poll the socket non-blockingly-ish: frames arrive through
 		// the session callbacks on engine threads, and a STOP must
 		// interrupt promptly. A short sleep loop keeps things simple
@@ -428,29 +541,49 @@ bool run_capture(const std::vector<uint8_t> &payload, CaptureRun &run)
 		FD_ZERO(&read_fds);
 		FD_SET(g_socket, &read_fds);
 		timeval timeout = {.tv_sec = 0, .tv_usec = 100 * 1000};
-		if (select(g_socket + 1, &read_fds, nullptr, nullptr, &timeout) > 0) {
+		const int ready = select(g_socket + 1, &read_fds, nullptr, nullptr, &timeout);
+		if (ready < 0 && errno != EINTR) {
+			control_lost = true;
+			break;
+		}
+		if (ready > 0) {
 			if (!recv_message(header, message_payload))
-				break; // Client vanished; tear down below.
+				control_lost = true;
+			if (control_lost)
+				break; // Client vanished or sent a malformed packet.
 			const auto type = static_cast<ipc::MessageType>(header.type);
 			switch (type) {
 			case ipc::MessageType::Ack: {
+				if (header.size != 0)
+					return false;
 				std::scoped_lock lock(run.ipc_mutex);
-				run.ack_received = true;
+				if (run.ack_pending) {
+					run.ack_received = true;
+					run.ack_pending = false;
+					if (run.stopping)
+						run.stop_requested.store(true);
+				}
 				run.ipc_cv.notify_all();
 				break;
 			}
 			case ipc::MessageType::Stop:
 			case ipc::MessageType::Shutdown: {
+				if (header.size != 0)
+					return false;
 				std::scoped_lock lock(run.ipc_mutex);
 				run.stopping = true;
-				run.stop_requested = true;
+				if (!run.ack_pending)
+					run.stop_requested.store(true);
 				run.ipc_cv.notify_all();
 				break;
 			}
 			default:
+				control_lost = true;
 				break;
 			}
-			if (run.stop_requested)
+			if (control_lost)
+				break;
+			if (run.stop_requested.load())
 				break;
 		}
 	}
@@ -458,7 +591,7 @@ bool run_capture(const std::vector<uint8_t> &payload, CaptureRun &run)
 	run.session.stop();
 	run.stager.release();
 	log_info("[ipc] helper capture ended");
-	return !run.failed;
+	return !run.failed.load() && !control_lost;
 }
 
 } // namespace
@@ -478,11 +611,16 @@ int main(int argc, char **argv)
 	// The parent passes one end of a freshly created socketpair; anything
 	// below 3 would collide with the standard streams and any invalid
 	// descriptor means the spawn contract is broken.
-	if (socket_argument < 3 || fcntl(static_cast<int>(socket_argument), F_GETFD) == -1) {
+	if (socket_argument < 3 || socket_argument > std::numeric_limits<int>::max() ||
+	    fcntl(static_cast<int>(socket_argument), F_GETFD) == -1) {
 		fprintf(stderr, "usage: obs-kwin-capture-helper --socket=<fd>\n");
 		return 2;
 	}
 	g_socket = static_cast<int>(socket_argument);
+	if (!sanitize_inherited_descriptors(g_socket)) {
+		fprintf(stderr, "failed to sanitize inherited file descriptors\n");
+		return 1;
+	}
 
 	// Engine logs go to stderr; OBS captures them into its log file when
 	// launched from a terminal, and they aid standalone debugging.
@@ -517,12 +655,16 @@ int main(int argc, char **argv)
 			break;
 		}
 		case ipc::MessageType::Stop:
+			if (header.size != 0)
+				return 1;
 			break; // Nothing active.
 		case ipc::MessageType::Shutdown:
+			if (header.size != 0)
+				return 1;
 			log_info("[ipc] shutdown requested; helper exiting");
 			return 0;
 		default:
-			break;
+			return 1;
 		}
 	}
 

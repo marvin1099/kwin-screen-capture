@@ -21,12 +21,14 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <map>
 #include <poll.h>
 
 #include "log.hpp"
+#include "output-selection.hpp"
 #include "permission.hpp"
 
 extern "C" {
@@ -41,10 +43,6 @@ namespace {
 
 /// Give up on a stream request after this long without an answer.
 constexpr auto kStreamRequestTimeout = std::chrono::seconds(5);
-
-/// Bound for wl_display sync roundtrips; wl_display_roundtrip itself has no
-/// timeout and a wedged sync would block the calling thread forever.
-constexpr auto kSyncTimeout = std::chrono::seconds(3);
 
 /// Highest protocol revision this plugin understands.
 constexpr uint32_t kScreencastMaxVersion = 6;
@@ -68,8 +66,8 @@ constexpr wl_callback_listener kSyncListener = {
 };
 
 /// Bounded replacement for wl_display_roundtrip(): returns false when the
-/// compositor fails to answer the sync within kSyncTimeout.
-bool bounded_sync(struct wl_display *display)
+/// compositor fails to answer within the caller's deadline.
+bool bounded_sync(struct wl_display *display, std::chrono::milliseconds timeout)
 {
 	auto *callback = wl_display_sync(display);
 	if (!callback)
@@ -78,7 +76,7 @@ bool bounded_sync(struct wl_display *display)
 	bool done = false;
 	wl_callback_add_listener(callback, &kSyncListener, &done);
 
-	const auto deadline = std::chrono::steady_clock::now() + kSyncTimeout;
+	const auto deadline = std::chrono::steady_clock::now() + timeout;
 	while (!done && std::chrono::steady_clock::now() < deadline) {
 		wl_display_flush(display);
 
@@ -291,7 +289,7 @@ KwinScreencast::KwinScreencast() : impl_(std::make_unique<Impl>()) {}
 
 KwinScreencast::~KwinScreencast() = default;
 
-bool KwinScreencast::connect_to_compositor(bool setup_permissions)
+bool KwinScreencast::connect_to_compositor(bool setup_permissions, uint32_t sync_timeout_ms)
 {
 	if (impl_->display)
 		return true; // Already connected.
@@ -333,7 +331,8 @@ bool KwinScreencast::connect_to_compositor(bool setup_permissions)
 
 	// First roundtrip: advertise globals and bind them. The listener needs a
 	// reference to itself for wl_outputs, so attach per-output listeners now.
-	if (!bounded_sync(impl_->display)) {
+	const auto sync_timeout = std::chrono::milliseconds(sync_timeout_ms);
+	if (!bounded_sync(impl_->display, sync_timeout)) {
 		log_error("[kwin-screencast] compositor did not answer the initial registry sync");
 		return false;
 	}
@@ -343,7 +342,7 @@ bool KwinScreencast::connect_to_compositor(bool setup_permissions)
 		kde_output_order_v1_add_listener(impl_->output_order, &order_listener, impl_.get());
 
 	// Second roundtrip: collect geometry/mode/name/order events.
-	if (!bounded_sync(impl_->display)) {
+	if (!bounded_sync(impl_->display, sync_timeout)) {
 		log_error("[kwin-screencast] compositor did not answer the output info sync");
 		return false;
 	}
@@ -384,34 +383,21 @@ std::optional<KwinScreencast::StreamRequest> KwinScreencast::start_stream(const 
 		return std::nullopt;
 	}
 
-	struct wl_output *chosen = nullptr;
-	OutputInfo *chosen_info = nullptr;
+	std::vector<struct wl_output *> output_handles;
+	std::vector<OutputInfo> output_infos;
+	output_handles.reserve(impl_->outputs.size());
+	output_infos.reserve(impl_->outputs.size());
 	for (auto &[output, info] : impl_->outputs) {
-		if (!output_name.empty() && info.name == output_name) {
-			chosen = output;
-			chosen_info = &info;
-			break;
-		}
+		output_handles.push_back(output);
+		output_infos.push_back(info);
 	}
-	if (!chosen && !impl_->outputs.empty()) {
-		// Default to the primary output in arrangement order; the
-		// map's pointer-key order would be arbitrary.
-		for (const auto &preferred : impl_->output_order_names) {
-			for (auto &[output, info] : impl_->outputs) {
-				if (info.name == preferred) {
-					chosen = output;
-					chosen_info = &info;
-					break;
-				}
-			}
-			if (chosen)
-				break;
-		}
-		if (!chosen) {
-			chosen = impl_->outputs.begin()->first;
-			chosen_info = &impl_->outputs.begin()->second;
-		}
+	const auto selected = select_output_index(output_infos, impl_->output_order_names, output_name);
+	if (!selected && !output_name.empty()) {
+		log_error("[kwin-screencast] requested output '%s' is no longer available", output_name.c_str());
+		return std::nullopt;
 	}
+	struct wl_output *chosen = selected ? output_handles[*selected] : nullptr;
+	OutputInfo *chosen_info = selected ? &impl_->outputs.at(chosen) : nullptr;
 	if (!chosen || !chosen_info || chosen_info->width == 0 || chosen_info->height == 0) {
 		log_error("[kwin-screencast] no usable output found (requested '%s')", output_name.c_str());
 		return std::nullopt;
@@ -499,35 +485,65 @@ bool KwinScreencast::pump_events(std::string *error)
 		return false;
 	}
 
-	while (true) {
-		// Drain everything already parsed in the connection queue.
-		int ret = wl_display_dispatch_pending(impl_->display);
-		if (ret < 0) {
+	// prepare_read() only reserves the read side; it does not fetch socket
+	// data. Drain queued events until a read can be prepared, then consume
+	// the bytes that made the external fd readable.
+	while (wl_display_prepare_read(impl_->display) != 0) {
+		if (wl_display_dispatch_pending(impl_->display) < 0) {
 			if (error)
 				*error = "Wayland connection error";
 			return false;
 		}
-		if (ret > 0) {
-			if (terminated()) {
-				if (error)
-					*error = "capture stream terminated by compositor";
-				return false;
-			}
-			continue;
+		if (terminated()) {
+			if (error)
+				*error = "capture stream terminated by compositor";
+			return false;
 		}
+	}
 
-		// Queue is empty. Claim the read side; if events raced in during
-		// the claim they are dispatched on the next pass, otherwise we
-		// release the claim - the caller re-invokes us whenever the fd
-		// becomes readable again.
-		if (wl_display_prepare_read(impl_->display) == 0)
-			wl_display_cancel_read(impl_->display);
-		else
-			continue;
+	if (wl_display_flush(impl_->display) < 0 && errno != EAGAIN) {
+		wl_display_cancel_read(impl_->display);
+		if (error)
+			*error = "failed to flush Wayland requests";
+		return false;
+	}
 
-		wl_display_flush(impl_->display);
+	struct pollfd pfd = {};
+	pfd.fd = wl_display_get_fd(impl_->display);
+	pfd.events = POLLIN;
+	const int ready = poll(&pfd, 1, 0);
+	if (ready < 0) {
+		const int poll_error = errno;
+		wl_display_cancel_read(impl_->display);
+		if (poll_error == EINTR)
+			return true;
+		if (error)
+			*error = "failed to poll Wayland connection";
+		return false;
+	}
+
+	if (ready == 0 || !(pfd.revents & POLLIN)) {
+		wl_display_cancel_read(impl_->display);
+		if (ready > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+			if (error)
+				*error = "Wayland connection closed unexpectedly";
+			return false;
+		}
 		return true;
 	}
+
+	if (wl_display_read_events(impl_->display) < 0 || wl_display_dispatch_pending(impl_->display) < 0) {
+		if (error)
+			*error = "Wayland connection error";
+		return false;
+	}
+
+	if (terminated()) {
+		if (error)
+			*error = "capture stream terminated by compositor";
+		return false;
+	}
+	return true;
 }
 
 } // namespace obskwin

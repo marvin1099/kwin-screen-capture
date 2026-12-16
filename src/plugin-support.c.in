@@ -4,7 +4,7 @@
  *
  * Derived from obs-plugintemplate (https://github.com/obsproject/obs-plugintemplate),
  * which is licensed under GPL-2.0-or-later. This file therefore remains
- * GPL-2.0-or-later; it is compatible with this project's AGPL-3.0-or-later.
+ * GPL-2.0-or-later; it is compatible with this project's AGPL-3.0-only.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by

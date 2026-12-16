@@ -122,12 +122,6 @@ void query_dmabuf_capabilities(CaptureSettings &settings)
 		bfree(drm_formats);
 		return;
 	}
-	if (transport && strcmp(transport, "shm") == 0) {
-		obskwin::log_info("[source] transport override: shared memory only");
-		bfree(drm_formats);
-		return;
-	}
-
 	collect(kDrmFormatXrgb8888, settings.bgrx_modifiers);
 	collect(kDrmFormatArgb8888, settings.bgra_modifiers);
 	collect(kDrmFormatAbgr8888, settings.rgba_modifiers);
@@ -139,7 +133,7 @@ void query_dmabuf_capabilities(CaptureSettings &settings)
 		const auto linear_only = [](std::vector<uint64_t> &mods) {
 			std::vector<uint64_t> keep;
 			for (uint64_t m : mods) {
-				if (m == 0 || m == kDrmModifierInvalid)
+				if (m == 0)
 					keep.push_back(m);
 			}
 			mods.swap(keep);
@@ -175,10 +169,22 @@ void query_dmabuf_capabilities(CaptureSettings &settings)
  *    time and lifecycle changes always happen on OBS threads after joining
  *    workers, so its use stays serialized.
  */
+struct KwinSource;
+
+struct CallbackTarget {
+	std::mutex mutex;
+	KwinSource *source = nullptr;
+	uint64_t generation = 0;
+};
+
 struct KwinSource {
-	explicit KwinSource(obs_source_t *src) : source(src) {}
+	explicit KwinSource(obs_source_t *src) : source(src), callback_target(std::make_shared<CallbackTarget>())
+	{
+		callback_target->source = this;
+	}
 
 	obs_source_t *source;
+	std::shared_ptr<CallbackTarget> callback_target;
 
 	std::mutex lock;
 	/// Serializes spawn/destroy so worker joins never race each other.
@@ -190,6 +196,7 @@ struct KwinSource {
 	std::unique_ptr<CaptureSession> session;
 	std::unique_ptr<HelperClient> helper;
 	std::thread worker;
+	bool worker_done = true;   ///< Set after a start attempt returns.
 	bool session_dead = false; ///< Engine reported fatal; drop at next tick.
 	std::string last_error;
 	uint64_t retry_at_ns = 0;
@@ -341,18 +348,34 @@ void run_attempt(KwinSource *self, uint64_t generation, const CaptureSettings &a
 	auto session = std::make_unique<CaptureSession>();
 	auto helper = std::make_unique<HelperClient>();
 	std::string error;
+	const auto target = self->callback_target;
 
-	const auto on_frame = [self](const VideoFrameView &view) {
-		deliver_frame(self, view);
+	const auto on_frame = [target, generation](const VideoFrameView &view) {
+		std::scoped_lock target_lock(target->mutex);
+		KwinSource *source = target->source;
+		if (!source || target->generation != generation)
+			return;
+		{
+			std::scoped_lock lock(source->lock);
+			if (!source->active || source->generation != generation)
+				return;
+		}
+		deliver_frame(source, view);
 	};
-	const auto on_error = [self](const std::string &message) {
+	const auto on_error = [target, generation](const std::string &message) {
 		// Fatal errors surface on engine threads where tearing down
 		// would self-deadlock. Record the failure; the owning thread
 		// drops the capture at the next tick.
-		std::scoped_lock lock(self->lock);
-		self->last_error = message;
-		self->retry_at_ns = now_ns();
-		self->session_dead = true;
+		std::scoped_lock target_lock(target->mutex);
+		KwinSource *source = target->source;
+		if (!source || target->generation != generation)
+			return;
+		std::scoped_lock lock(source->lock);
+		if (!source->active || source->generation != generation)
+			return;
+		source->last_error = message;
+		source->retry_at_ns = now_ns();
+		source->session_dead = true;
 	};
 
 	bool ok;
@@ -374,10 +397,10 @@ void run_attempt(KwinSource *self, uint64_t generation, const CaptureSettings &a
 			self->session = std::move(session);
 			self->helper.reset();
 		}
-		self->last_error.clear();
-		// A stale flag from the previous incarnation would make the
-		// next tick tear this fresh capture right back down.
-		self->session_dead = false;
+		// An asynchronous error may arrive before start() returns. Do
+		// not erase it here; the owner thread will tear this attempt down.
+		if (!self->session_dead)
+			self->last_error.clear();
 	} else {
 		self->last_error = error;
 		obskwin::log_warning("[source] attempt failed: %s", error.c_str());
@@ -393,12 +416,7 @@ void spawn_attempt(KwinSource *self)
 	// for it while holding it would deadlock.
 	std::scoped_lock lifecycle(self->lifecycle_mutex);
 
-	bool join_needed;
-	{
-		std::scoped_lock lock(self->lock);
-		join_needed = self->worker.joinable();
-	}
-	if (join_needed)
+	if (self->worker.joinable())
 		self->worker.join();
 
 	// Take the previous capture out of the source state so it can be
@@ -423,6 +441,10 @@ void spawn_attempt(KwinSource *self)
 		attempt_settings = self->settings;
 		use_helper = self->use_helper;
 	}
+	{
+		std::scoped_lock target_lock(self->callback_target->mutex);
+		self->callback_target->generation = generation;
+	}
 	dead_session.reset();
 	dead_helper.reset();
 
@@ -430,8 +452,11 @@ void spawn_attempt(KwinSource *self)
 	if (!self->active || generation != self->generation)
 		return; // Superseded meanwhile; nothing was started.
 
+	self->worker_done = false;
 	self->worker = std::thread([self, generation, attempt_settings, use_helper]() {
 		run_attempt(self, generation, attempt_settings, use_helper);
+		std::scoped_lock lock(self->lock);
+		self->worker_done = true;
 	});
 }
 
@@ -465,20 +490,44 @@ void *create(obs_data_t *settings, obs_source_t *source)
 	return self;
 }
 
-void destroy(void *data)
+void stop_capture(KwinSource *self, bool destroying)
 {
-	auto *self = static_cast<KwinSource *>(data);
+	uint64_t generation;
 	{
 		std::scoped_lock lock(self->lock);
 		self->active = false;
-		self->generation++; // Invalidate any running attempt.
+		generation = ++self->generation;
 	}
-	std::scoped_lock lifecycle(self->lifecycle_mutex);
-	if (self->worker.joinable())
-		self->worker.join();
 
-	self->session.reset();
-	self->helper.reset();
+	{
+		std::scoped_lock target_lock(self->callback_target->mutex);
+		self->callback_target->generation = generation;
+		if (destroying)
+			self->callback_target->source = nullptr;
+	}
+
+	std::unique_ptr<CaptureSession> dead_session;
+	std::unique_ptr<HelperClient> dead_helper;
+	{
+		std::scoped_lock lifecycle(self->lifecycle_mutex);
+		if (self->worker.joinable())
+			self->worker.join();
+		{
+			std::scoped_lock lock(self->lock);
+			dead_session = std::move(self->session);
+			dead_helper = std::move(self->helper);
+			self->session_dead = false;
+			self->worker_done = true;
+		}
+		dead_session.reset();
+		dead_helper.reset();
+	}
+}
+
+void destroy(void *data)
+{
+	auto *self = static_cast<KwinSource *>(data);
+	stop_capture(self, true);
 
 	obs_enter_graphics();
 	release_render_state(self);
@@ -521,7 +570,7 @@ void activate(void *data)
 void deactivate(void *data)
 {
 	auto *self = static_cast<KwinSource *>(data);
-	spawn_attempt(self); // With active=false this only joins and cleans up.
+	stop_capture(self, false);
 
 	obs_enter_graphics();
 	release_render_state(self);
@@ -565,15 +614,13 @@ void video_tick(void *data, float)
 	// All teardowns below join engine threads whose callbacks publish
 	// through self->lock, so this function never holds that lock while
 	// waiting on them.
-	if (!self->active)
-		return;
-
 	// Drop a poisoned capture here on the owning thread rather than
 	// inside the engine callback that reported the failure. The reset
 	// runs WITHOUT the lock: teardown joins threads whose error
 	// callbacks need that same lock to finish publishing.
 	std::unique_ptr<CaptureSession> dead_session;
 	std::unique_ptr<HelperClient> dead_helper;
+	bool had_dead_capture = false;
 	{
 		std::scoped_lock lock(self->lock);
 		if (!self->active)
@@ -583,18 +630,18 @@ void video_tick(void *data, float)
 			dead_session = std::move(self->session);
 			dead_helper = std::move(self->helper);
 			self->session_dead = false;
+			had_dead_capture = true;
 		}
 	}
 	dead_session.reset();
 	dead_helper.reset();
-	if (dead_session || dead_helper)
+	if (had_dead_capture)
 		return; // Restart on the next tick.
 
 	bool respawn_now = false;
 	{
 		std::scoped_lock lock(self->lock);
-		respawn_now = !self->session && !self->helper && !self->worker.joinable() &&
-			      now_ns() >= self->retry_at_ns;
+		respawn_now = !self->session && !self->helper && self->worker_done && now_ns() >= self->retry_at_ns;
 	}
 	if (respawn_now)
 		spawn_attempt(self);

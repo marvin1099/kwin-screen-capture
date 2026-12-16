@@ -28,6 +28,7 @@
 #include <optional>
 #include <vector>
 
+#include "../ipc/frame-memory.hpp"
 #include "../log.hpp"
 
 extern "C" {
@@ -298,8 +299,10 @@ void PipeWireConsumer::Impl::param_changed(void *data, uint32_t id, const struct
 		return;
 	}
 
-	if (info.size.width == 0 || info.size.height == 0) {
-		self->report_error("compositor offered an empty frame size");
+	if (info.size.width == 0 || info.size.height == 0 || info.size.width > ipc::kMaxFrameDimension ||
+	    info.size.height > ipc::kMaxFrameDimension ||
+	    static_cast<uint64_t>(info.size.width) * info.size.height * 4 > ipc::kMaxFrameStorageSize) {
+		self->report_error("compositor offered an invalid or oversized frame size");
 		return;
 	}
 
@@ -377,14 +380,24 @@ void PipeWireConsumer::Impl::process(void *data)
 	view.width = self->width;
 	view.height = self->height;
 	view.format = self->format;
+	view.drm_format = self->drm_format;
+	view.drm_modifier = self->drm_modifier;
 	view.timestamp_ns = now_monotonic_ns();
 
 	if (plane.type == SPA_DATA_DmaBuf) {
-		const uint32_t planes = std::min<uint32_t>(buffer.n_datas, 4);
-		bool usable = planes > 0;
+		// The negotiated formats are packed, single-plane DRM layouts.
+		const uint32_t planes = buffer.n_datas;
+		bool usable = planes == 1;
 		for (uint32_t p = 0; p < planes; ++p) {
 			const struct spa_data &part = buffer.datas[p];
-			if (part.fd < 0 || part.chunk->stride <= 0 ||
+			size_t frame_bytes = 0;
+			if (p >= 4 || part.fd < 0 || !part.chunk || part.chunk->stride <= 0 ||
+			    part.chunk->offset > part.maxsize || part.chunk->size > part.maxsize - part.chunk->offset ||
+			    !ipc::packed_frame_storage_size(self->width, self->height,
+							    static_cast<uint32_t>(part.chunk->stride), &frame_bytes) ||
+			    frame_bytes > ipc::kMaxFrameStorageSize || part.chunk->size < frame_bytes ||
+			    part.chunk->size > ipc::kMaxFrameStorageSize ||
+			    static_cast<uint64_t>(part.chunk->stride) < static_cast<uint64_t>(self->width) * 4 ||
 			    (part.chunk->flags & SPA_CHUNK_FLAG_CORRUPTED) != 0) {
 				usable = false;
 				break;
@@ -401,21 +414,32 @@ void PipeWireConsumer::Impl::process(void *data)
 			return;
 		}
 		view.dmabuf_planes = planes;
-		view.drm_format = self->drm_format;
-		view.drm_modifier = self->drm_modifier;
-	} else {
-		if (plane.data == nullptr || plane.chunk->stride <= 0 || plane.chunk->size == 0 ||
+	} else if (plane.type == SPA_DATA_MemPtr) {
+		size_t frame_bytes = 0;
+		if (!plane.data || !plane.chunk || plane.chunk->stride <= 0 || plane.chunk->size == 0 ||
+		    plane.chunk->offset > plane.maxsize || plane.chunk->size > plane.maxsize - plane.chunk->offset ||
+		    !ipc::packed_frame_storage_size(self->width, self->height,
+						    static_cast<uint32_t>(plane.chunk->stride), &frame_bytes) ||
+		    frame_bytes > ipc::kMaxFrameStorageSize || plane.chunk->size < frame_bytes ||
+		    static_cast<uint64_t>(plane.chunk->stride) < static_cast<uint64_t>(self->width) * 4 ||
 		    (plane.chunk->flags & SPA_CHUNK_FLAG_CORRUPTED) != 0 ||
-		    (uint64_t)plane.chunk->size < (uint64_t)plane.chunk->stride * self->height) {
+		    plane.chunk->size > ipc::kMaxFrameStorageSize) {
 			pw_stream_queue_buffer(self->stream, self->held_buffer);
 			self->held_buffer = nullptr;
 			if (self->empty_polls++ == 0)
 				log_warning("[pipewire] buffer unusable: data=%p stride=%d size=%u type=%u", plane.data,
-					    plane.chunk->stride, plane.chunk->size, plane.type);
+					    plane.chunk ? plane.chunk->stride : 0, plane.chunk ? plane.chunk->size : 0,
+					    plane.type);
 			return;
 		}
-		view.data = plane.data;
+		view.data = static_cast<uint8_t *>(plane.data) + plane.chunk->offset;
 		view.stride = static_cast<uint32_t>(plane.chunk->stride);
+	} else {
+		pw_stream_queue_buffer(self->stream, self->held_buffer);
+		self->held_buffer = nullptr;
+		if (self->empty_polls++ == 0)
+			log_warning("[pipewire] unsupported PipeWire memory type %u", plane.type);
+		return;
 	}
 
 	if (self->delivered_frames++ == 0)

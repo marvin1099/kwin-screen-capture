@@ -21,51 +21,22 @@
 
 #include "log.hpp"
 
-#include <chrono>
-#include <thread>
-
 namespace obskwin {
 
 std::vector<OutputInfo> CaptureSession::enumerate_outputs()
 {
-	// Permission setup is part of probing on purpose: KWin hides its
-	// screencast extension from clients without a matching .desktop entry,
-	// so skipping it here would leave the properties UI permanently empty
-	// until a capture had been started at least once.
-	switch (KwinPermission::ensure()) {
-	case KwinPermission::Status::CreatedTempEntry:
-		log_info("[session] probe created a fresh KWin permission entry");
-		break;
-	case KwinPermission::Status::Failed:
-		log_warning("[session] probe: permission setup failed; listing anyway");
-		break;
-	case KwinPermission::Status::Granted:
-		break;
+	// Output globals are public; do not create permissions or retry KWin's
+	// private interface probe from OBS's synchronous properties callback.
+	// Permission setup and retries happen on the capture worker at start().
+	KwinScreencast probe;
+	// Each roundtrip is capped at 250 ms so opening/refreshing OBS properties
+	// cannot inherit the multi-second permission setup or capture timeouts.
+	if (!probe.connect_to_compositor(false, 250)) {
+		log_warning("[session] output probe: no Wayland compositor reachable "
+			    "(is OBS running inside the Wayland session?)");
+		return {};
 	}
-
-	// KWin evaluates permission entries per connection, asynchronously: right
-	// after a fresh entry (or a compositor start) the first few connections
-	// can still be denied even though the files are already in place. Retry
-	// briefly before declaring the session unsupported.
-	constexpr int kMaxAttempts = 5;
-	for (int attempt = 1;; ++attempt) {
-		KwinScreencast probe;
-		if (!probe.connect_to_compositor(false)) {
-			log_warning("[session] output probe: no Wayland compositor reachable "
-				    "(is OBS running inside the Wayland session?)");
-			return {};
-		}
-		if (probe.kwin_detected())
-			return probe.list_outputs();
-		if (attempt >= kMaxAttempts) {
-			log_warning("[session] output probe: KWin did not offer zkde_screencast_unstable_v1 "
-				    "in %d attempts; either this is not a Plasma Wayland session or the "
-				    "permission entry was just created",
-				    kMaxAttempts);
-			return {};
-		}
-		std::this_thread::sleep_for(std::chrono::milliseconds(400));
-	}
+	return probe.list_outputs();
 }
 
 void CaptureSession::forward_error(const std::string &message)
