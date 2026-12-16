@@ -1,16 +1,16 @@
 # -----------------------------------------------------------------------------
 # obs-kwin-capture - Direct KWin screen capture source for OBS Studio
 #
-# Captures monitors by talking to KWin's private zkde-screencast-unstable-v1
-# Wayland protocol directly (no xdg-desktop-portal round-trip), then receives
-# frames over PipeWire.
+# Captures monitors and windows by talking to KWin's private Wayland protocols
+# directly (no xdg-desktop-portal round-trip), then receives frames over
+# PipeWire.
 # -----------------------------------------------------------------------------
 
 cmake_minimum_required(VERSION 3.28)
 
 project(
   obs-kwin-capture
-  VERSION 0.1.1
+  VERSION 0.2.0
   DESCRIPTION "Direct KWin screen capture source for OBS Studio on Wayland"
   LANGUAGES C CXX)
 
@@ -80,7 +80,12 @@ file(MAKE_DIRECTORY "${PROTOCOL_GENERATED_DIR}")
 set(PROTOCOL_SOURCES "")
 set(PROTOCOL_HEADERS "")
 
-foreach(_proto IN ITEMS kde-output-order-v1 zkde-screencast-unstable-v1)
+foreach(
+  _proto
+  IN ITEMS
+    kde-output-order-v1
+    plasma-window-management
+    zkde-screencast-unstable-v1)
   set(_xml "${PROTOCOL_XML_DIR}/${_proto}.xml")
   set(_header "${PROTOCOL_GENERATED_DIR}/${_proto}.h")
   set(_code "${PROTOCOL_GENERATED_DIR}/${_proto}-protocol.c")

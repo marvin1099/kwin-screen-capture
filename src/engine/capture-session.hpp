@@ -36,7 +36,9 @@ namespace obskwin {
  * @brief User-facing configuration of one capture.
  */
 struct CaptureSettings {
+	bool capture_window = false;
 	std::string output_name; ///< Exact output name; empty selects the first.
+	WindowInfo window;       ///< UUID plus persistent application/title selector.
 	CursorMode cursor = CursorMode::Embedded;
 
 	/// Graphics-side DMA-BUF import abilities; queried once per process
@@ -79,6 +81,7 @@ struct CaptureSettings {
 class CaptureSession {
 public:
 	using FrameCallback = std::function<void(const VideoFrameView &)>;
+	using FormatCallback = std::function<void(uint32_t, uint32_t)>;
 	using ErrorCallback = std::function<void(const std::string &)>;
 
 	CaptureSession() = default;
@@ -90,13 +93,17 @@ public:
 	/** Outputs currently exposed by KWin (fresh probe connection). */
 	static std::vector<OutputInfo> enumerate_outputs();
 
+	/** Windows currently exposed by KWin (fresh probe connection). */
+	static std::vector<WindowInfo> enumerate_windows(std::string *error_out = nullptr);
+
 	/**
 	 * @brief Begin capturing the configured target.
 	 *
 	 * @param error_out Receives the failure reason when returning false.
+	 * @param on_format Receives PipeWire stream dimensions as soon as they are negotiated.
 	 */
 	bool start(const CaptureSettings &settings, FrameCallback on_frame, ErrorCallback on_error,
-		   std::string *error_out);
+		   std::string *error_out, FormatCallback on_format = {});
 
 	/** Stop capturing and release all resources; idempotent. */
 	void stop();

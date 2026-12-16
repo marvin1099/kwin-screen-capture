@@ -26,6 +26,7 @@
 #include <ctime>
 #include <mutex>
 #include <optional>
+#include <sys/mman.h>
 #include <vector>
 
 #include "../ipc/frame-memory.hpp"
@@ -155,9 +156,15 @@ struct PipeWireConsumer::Impl {
 	uint64_t drm_modifier = kDrmModifierInvalid;
 
 	// Newest dequeued buffer, held until the next process cycle so frames
-	// can be handed upstream without any staging copy. Returned to the
-	// stream before teardown.
+	// can be handed upstream without any staging copy. Returned while its
+	// pool is live; discarded if either endpoint terminates the stream.
 	struct pw_buffer *held_buffer = nullptr;
+	// A disconnected PipeWire stream may already have reclaimed its buffers.
+	// Never queue held_buffer after the state has left paused/streaming.
+	bool buffer_pool_available = false;
+	// A compositor-side stream close can precede PipeWire's unconnected state.
+	// Keep the pool invalidated once either event loop reports a fatal end.
+	bool stream_terminated = false;
 
 	// Diagnostics.
 	uint64_t delivered_frames = 0;
@@ -166,13 +173,15 @@ struct PipeWireConsumer::Impl {
 	// Delivery plumbing.
 	std::mutex delivery_mutex;
 	FrameCallback on_frame;
+	FormatCallback on_format;
 	ErrorCallback on_error;
 	bool error_reported = false;
 
-	void store_callbacks(FrameCallback frame_cb, ErrorCallback error_cb)
+	void store_callbacks(FrameCallback frame_cb, FormatCallback format_cb, ErrorCallback error_cb)
 	{
 		std::scoped_lock lock(delivery_mutex);
 		on_frame = std::move(frame_cb);
+		on_format = std::move(format_cb);
 		on_error = std::move(error_cb);
 		error_reported = false;
 	}
@@ -181,16 +190,18 @@ struct PipeWireConsumer::Impl {
 	{
 		std::scoped_lock lock(delivery_mutex);
 		on_frame = nullptr;
+		on_format = nullptr;
 		on_error = nullptr;
 	}
 
-	/// Return the held buffer to the stream. Must run with the loop lock
-	/// held and while the stream still exists.
+	/// Return the held buffer only while its pool is live. Must run with the
+	/// loop lock held.
 	void recycle_held_buffer()
 	{
-		if (!held_buffer || !stream)
+		if (!held_buffer)
 			return;
-		pw_stream_queue_buffer(stream, held_buffer);
+		if (stream && buffer_pool_available)
+			pw_stream_queue_buffer(stream, held_buffer);
 		held_buffer = nullptr;
 	}
 
@@ -218,6 +229,17 @@ struct PipeWireConsumer::Impl {
 			local(view);
 	}
 
+	void deliver_format(uint32_t frame_width, uint32_t frame_height)
+	{
+		FormatCallback local;
+		{
+			std::scoped_lock lock(delivery_mutex);
+			local = on_format;
+		}
+		if (local)
+			local(frame_width, frame_height);
+	}
+
 	/// Release all PipeWire resources. Requires that the loop thread has
 	/// been stopped beforehand so no events can fire during destruction.
 	void teardown()
@@ -243,6 +265,8 @@ struct PipeWireConsumer::Impl {
 		core = nullptr;
 		context = nullptr;
 		loop = nullptr;
+		held_buffer = nullptr;
+		buffer_pool_available = false;
 	}
 
 	static void state_changed(void *data, enum pw_stream_state old, enum pw_stream_state state,
@@ -252,7 +276,7 @@ struct PipeWireConsumer::Impl {
 	static void external_fd_ready(void *data, int fd, uint32_t mask);
 };
 
-void PipeWireConsumer::Impl::state_changed(void *data, enum pw_stream_state, enum pw_stream_state state,
+void PipeWireConsumer::Impl::state_changed(void *data, enum pw_stream_state old, enum pw_stream_state state,
 					   const char *error_message)
 {
 	auto *self = static_cast<Impl *>(data);
@@ -260,12 +284,28 @@ void PipeWireConsumer::Impl::state_changed(void *data, enum pw_stream_state, enu
 
 	switch (state) {
 	case PW_STREAM_STATE_ERROR:
-		self->report_error(error_message ? error_message : "unknown PipeWire error");
-		break;
 	case PW_STREAM_STATE_UNCONNECTED:
-		self->report_error("PipeWire stream became unconnected");
+		// PipeWire may reclaim buffers before the owner thread handles the
+		// error callback. Drop the pointer rather than returning stale memory.
+		self->stream_terminated = true;
+		self->buffer_pool_available = false;
+		self->held_buffer = nullptr;
+		self->report_error(state == PW_STREAM_STATE_ERROR
+					   ? (error_message ? error_message : "unknown PipeWire error")
+					   : "PipeWire stream became unconnected");
 		break;
 	default:
+		self->buffer_pool_available = !self->stream_terminated &&
+					      (state == PW_STREAM_STATE_PAUSED || state == PW_STREAM_STATE_STREAMING);
+		if (old == PW_STREAM_STATE_STREAMING && state == PW_STREAM_STATE_PAUSED) {
+			// A window resize makes KWin pause the stream, renegotiate the
+			// frame dimensions, then resume it. Return our last borrowed
+			// buffer and flush any older frames still queued with the
+			// previous geometry before the new format is applied.
+			self->recycle_held_buffer();
+			if (self->stream && pw_stream_flush(self->stream, false) < 0)
+				log_warning("[pipewire] failed to flush frames after stream pause");
+		}
 		break;
 	}
 }
@@ -306,12 +346,24 @@ void PipeWireConsumer::Impl::param_changed(void *data, uint32_t id, const struct
 		return;
 	}
 
+	const uint32_t drm_format = translate_to_drm_fourcc(*negotiated);
+	const bool dmabuf_negotiated = spa_pod_find_prop(param, nullptr, SPA_FORMAT_VIDEO_modifier) != nullptr;
+	const uint64_t drm_modifier = dmabuf_negotiated ? info.modifier : kDrmModifierInvalid;
+	const bool size_changed = self->width != info.size.width || self->height != info.size.height;
+	if (self->width != info.size.width || self->height != info.size.height || self->format != *negotiated ||
+	    self->drm_format != drm_format || self->dmabuf_negotiated != dmabuf_negotiated ||
+	    self->drm_modifier != drm_modifier) {
+		// Never re-present a buffer negotiated for the previous size/format
+		// using this new metadata. PipeWire replaces the pool as we answer
+		// the format negotiation below.
+		self->held_buffer = nullptr;
+	}
 	self->width = info.size.width;
 	self->height = info.size.height;
 	self->format = *negotiated;
-	self->drm_format = translate_to_drm_fourcc(self->format);
-	self->dmabuf_negotiated = spa_pod_find_prop(param, nullptr, SPA_FORMAT_VIDEO_modifier) != nullptr;
-	self->drm_modifier = self->dmabuf_negotiated ? info.modifier : kDrmModifierInvalid;
+	self->drm_format = drm_format;
+	self->dmabuf_negotiated = dmabuf_negotiated;
+	self->drm_modifier = drm_modifier;
 
 	if (self->dmabuf_negotiated) {
 		log_info("[pipewire] format %s, %ux%u, framerate %d/%d, dmabuf modifier 0x%llx",
@@ -322,9 +374,10 @@ void PipeWireConsumer::Impl::param_changed(void *data, uint32_t id, const struct
 			 self->width, self->height, info.framerate.num, info.framerate.denom);
 	}
 
-	// Accept shared memory always; DMA-BUF only when the compositor fixed
-	// a modifier-bearing format, i.e. it may hand out GPU buffers.
-	uint32_t buffer_types = 1u << SPA_DATA_MemPtr;
+	// Accept both shared-memory representations; PipeWire commonly chooses a
+	// memfd even though the same pool can expose a direct pointer. DMA-BUF is
+	// enabled only when the compositor fixed a modifier-bearing format.
+	uint32_t buffer_types = (1u << SPA_DATA_MemPtr) | (1u << SPA_DATA_MemFd);
 	if (self->dmabuf_negotiated)
 		buffer_types |= 1u << SPA_DATA_DmaBuf;
 
@@ -338,6 +391,8 @@ void PipeWireConsumer::Impl::param_changed(void *data, uint32_t id, const struct
 		&builder, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta, SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Header),
 		SPA_PARAM_META_size, SPA_POD_Int(sizeof(struct spa_meta_header))));
 	pw_stream_update_params(self->stream, params, 2);
+	if (size_changed)
+		self->deliver_format(self->width, self->height);
 }
 
 void PipeWireConsumer::Impl::process(void *data)
@@ -384,6 +439,17 @@ void PipeWireConsumer::Impl::process(void *data)
 	view.drm_modifier = self->drm_modifier;
 	view.timestamp_ns = now_monotonic_ns();
 
+	struct ScopedMapping {
+		void *address = MAP_FAILED;
+		size_t length = 0;
+
+		~ScopedMapping()
+		{
+			if (address != MAP_FAILED)
+				munmap(address, length);
+		}
+	} mapping;
+
 	if (plane.type == SPA_DATA_DmaBuf) {
 		// The negotiated formats are packed, single-plane DRM layouts.
 		const uint32_t planes = buffer.n_datas;
@@ -414,9 +480,9 @@ void PipeWireConsumer::Impl::process(void *data)
 			return;
 		}
 		view.dmabuf_planes = planes;
-	} else if (plane.type == SPA_DATA_MemPtr) {
+	} else if (plane.type == SPA_DATA_MemPtr || plane.type == SPA_DATA_MemFd) {
 		size_t frame_bytes = 0;
-		if (!plane.data || !plane.chunk || plane.chunk->stride <= 0 || plane.chunk->size == 0 ||
+		if (!plane.chunk || plane.chunk->stride <= 0 || plane.chunk->size == 0 || plane.maxsize == 0 ||
 		    plane.chunk->offset > plane.maxsize || plane.chunk->size > plane.maxsize - plane.chunk->offset ||
 		    !ipc::packed_frame_storage_size(self->width, self->height,
 						    static_cast<uint32_t>(plane.chunk->stride), &frame_bytes) ||
@@ -432,7 +498,31 @@ void PipeWireConsumer::Impl::process(void *data)
 					    plane.type);
 			return;
 		}
-		view.data = static_cast<uint8_t *>(plane.data) + plane.chunk->offset;
+
+		void *memory = plane.data;
+		if (!memory && plane.type == SPA_DATA_MemFd && plane.fd >= 0) {
+			mapping.length = plane.maxsize;
+			mapping.address =
+				mmap(nullptr, mapping.length, PROT_READ, MAP_SHARED, plane.fd, plane.mapoffset);
+			if (mapping.address == MAP_FAILED) {
+				pw_stream_queue_buffer(self->stream, self->held_buffer);
+				self->held_buffer = nullptr;
+				if (self->empty_polls++ == 0)
+					log_warning("[pipewire] failed to map memfd frame (size %u, offset %u)",
+						    plane.maxsize, plane.mapoffset);
+				return;
+			}
+			memory = mapping.address;
+		}
+		if (!memory) {
+			pw_stream_queue_buffer(self->stream, self->held_buffer);
+			self->held_buffer = nullptr;
+			if (self->empty_polls++ == 0)
+				log_warning("[pipewire] shared-memory frame has no mapped data");
+			return;
+		}
+
+		view.data = static_cast<uint8_t *>(memory) + plane.chunk->offset;
 		view.stride = static_cast<uint32_t>(plane.chunk->stride);
 	} else {
 		pw_stream_queue_buffer(self->stream, self->held_buffer);
@@ -460,6 +550,9 @@ void PipeWireConsumer::Impl::external_fd_ready(void *data, int fd, uint32_t mask
 		if (self->external_dispatch && !self->external_dispatch(&error)) {
 			log_warning("[pipewire] Wayland event pump failed: %s",
 				    error.empty() ? "unknown" : error.c_str());
+			self->stream_terminated = true;
+			self->buffer_pool_available = false;
+			self->held_buffer = nullptr;
 			self->report_error(error.empty() ? "Wayland event pump failed" : error);
 		}
 	}
@@ -476,8 +569,8 @@ PipeWireConsumer::~PipeWireConsumer()
 }
 
 bool PipeWireConsumer::start(uint32_t node_id, uint64_t object_serial, const StreamFormatCapabilities &caps,
-			     const ExternalEventSource &external, FrameCallback on_frame, ErrorCallback on_error,
-			     std::string *error_out)
+			     const ExternalEventSource &external, FrameCallback on_frame, FormatCallback on_format,
+			     ErrorCallback on_error, std::string *error_out)
 {
 	ensure_pipewire_initialized();
 
@@ -490,9 +583,12 @@ bool PipeWireConsumer::start(uint32_t node_id, uint64_t object_serial, const Str
 		return false;
 	};
 
-	impl_->store_callbacks(std::move(on_frame), std::move(on_error));
+	impl_->store_callbacks(std::move(on_frame), std::move(on_format), std::move(on_error));
 	impl_->external_fd = external.fd;
 	impl_->external_dispatch = external.dispatch;
+	impl_->stream_terminated = false;
+	impl_->buffer_pool_available = false;
+	impl_->held_buffer = nullptr;
 
 	impl_->loop = pw_thread_loop_new("obskwin-pipewire", nullptr);
 	if (!impl_->loop)

@@ -10,9 +10,9 @@
 > I take responsibility for all AI-generated code and will provide bug
 > fixes as needed.
 
-This plugin adds an OBS source that captures monitors by talking to KWin's
-private `zkde_screencast_unstable_v1` Wayland protocol directly and pulling
-frames over PipeWire:
+This plugin adds an OBS source that captures monitors or individual windows
+by talking to KWin's private Wayland protocols directly and pulling frames
+over PipeWire:
 
 ```
 KWin ──(zkde_screencast_unstable_v1)──► node id ──► PipeWire ──► OBS source
@@ -58,7 +58,11 @@ The archive contains the plugin and its helper binary; no build step needed.
 
 ## Features
 
-- Monitor capture straight from the compositor (SDR, packed RGB)
+- Monitor and individual-window capture straight from the compositor (SDR,
+  packed RGB)
+- Per-source **Capture window** checkbox switches the target selector. The
+  selected monitor and window are remembered independently; unplugged
+  monitors and closed windows remain selected and restore when they return
 - DMA-BUF zero-copy: frames are imported as GPU textures, never copied on
   the CPU; automatic fallback to shared memory when imports fail
 - **Capture OBS** mode: routes the capture through a small helper process
@@ -78,8 +82,18 @@ The archive contains the plugin and its helper binary; no build step needed.
 - OBS Studio 28+ (libobs), tested against 32.x
 - PipeWire 0.3.49+
 - wayland-client 1.20+
+- KWin's Plasma window-management protocol v17+ for window capture
 - A working Wayland session; capture uses KWin's private protocol directly,
   not xdg-desktop-portal
+
+## Selecting a window
+
+Enable **Capture window** in the source properties to switch from the display
+list to the current window list. Window entries show their title and app id.
+The selected display and window are stored separately, so switching modes
+doesn't overwrite the other choice. If a selected target is absent, its list
+entry remains visible as **Monitor unplugged** or **Not opened**; the saved
+window is resolved again when its app window reopens.
 
 ## Building (Arch)
 
@@ -168,7 +182,7 @@ src/
 ├── helper/
 │   └── helper-main.cpp        Standalone capture process (helper mode)
 └── engine/                    Capture engine (no direct <obs.h> includes)
-    ├── types.hpp              Shared value types (frames, outputs, cursors)
+    ├── types.hpp              Shared value types (frames, outputs, windows)
     ├── log.hpp                Logging seam into libobs
     ├── capture-session.*      Orchestrates permission + Wayland + PipeWire
     ├── ipc/
@@ -178,7 +192,8 @@ src/
     │   └── helper-client.*    Socket transport, spawn/reap, frame pump
     ├── kwin/
     │   ├── permission.*       .desktop-file permission management
-    │   └── screencast-session.*  Direct zkde-screencast session
+    │   ├── window-selection.hpp Persistent window identity and resolution
+    │   └── screencast-session.*  Direct KWin window/output streams
     └── pipewire/
         └── consumer.*         Frame consumption from the KWin-created node
 ```
@@ -197,8 +212,8 @@ Wayland protocol marshalling code is generated at build time with
 
 ## Limitations & roadmap
 
-- Window and region capture (`stream_window`, `stream_region`) are natural
-  next steps; the engine already speaks the required protocol version.
+- Region capture (`stream_region`) is a natural next step; the engine already
+  speaks the required protocol version.
 - HDR/10-bit import is not currently verified. Tested KWin 6.7 publishes
   only 8-bit (`BGRx`/`BGRA`) screencast formats even when an output runs in
   PQ; the plugin offers packed 10-bit formats if KWin negotiates them, but
@@ -224,6 +239,8 @@ or wlrobs.
   its "or later" clause and AGPLv3's compatibility with GPLv3.
 - `zkde-screencast-unstable-v1.xml` is **LGPL-2.1-or-later**; generated
   protocol marshalling code is covered by the same notice.
+- `plasma-window-management.xml` is **LGPL-2.1-or-later** and is used to
+  enumerate windows and resolve their compositor UUIDs.
 - `kde-output-order-v1.xml` is **MIT-CMU** (Copyright 2022 Xaver Hugl).
 - The full AGPL, GPL, LGPL, and MIT-CMU notices are installed under
   `share/licenses/obs-kwin-capture/` and included in release archives.

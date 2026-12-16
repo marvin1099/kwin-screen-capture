@@ -46,6 +46,18 @@ struct OutputInfo {
 };
 
 /**
+ * @brief A KWin-managed application window.
+ *
+ * The UUID is valid only for the current lifetime of the window. The
+ * application id and title provide a persistent selector across restarts.
+ */
+struct WindowInfo {
+	std::string uuid;
+	std::string app_id;
+	std::string title;
+};
+
+/**
  * @brief Pixel formats the engine may hand to consumers.
  *
  * Values map 1:1 onto libobs video_format entries used by the source layer.

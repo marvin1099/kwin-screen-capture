@@ -699,7 +699,11 @@ bool HelperClient::start(const CaptureSettings &settings, FrameCallback on_frame
 		return fail(std::string("could not start helper frame reader: ") + exception.what());
 	}
 
-	log_info("[ipc] helper %d capturing '%s'", static_cast<int>(impl_->child_pid), settings.output_name.c_str());
+	const std::string target_name =
+		settings.capture_window
+			? (!settings.window.title.empty() ? settings.window.title : settings.window.app_id)
+			: settings.output_name;
+	log_info("[ipc] helper %d capturing '%s'", static_cast<int>(impl_->child_pid), target_name.c_str());
 	return true;
 }
 

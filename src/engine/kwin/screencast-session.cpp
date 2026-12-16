@@ -26,13 +26,18 @@
 #include <cstring>
 #include <map>
 #include <poll.h>
+#include <set>
+#include <tuple>
+#include <utility>
 
 #include "log.hpp"
 #include "output-selection.hpp"
 #include "permission.hpp"
+#include "window-selection.hpp"
 
 extern "C" {
 #include <kde-output-order-v1.h>
+#include <plasma-window-management.h>
 #include <wayland-client.h>
 #include <zkde-screencast-unstable-v1.h>
 }
@@ -49,6 +54,12 @@ constexpr uint32_t kScreencastMaxVersion = 6;
 
 /// wl_output revision required for the name/description events we rely on.
 constexpr uint32_t kOutputMaxVersion = 4;
+
+/// Window discovery starts at this version because earlier versions do not
+/// expose the UUID-based window events used by the screencast protocol.
+constexpr uint32_t kWindowManagementMinVersion = 17;
+constexpr uint32_t kWindowManagementMaxVersion = 20;
+constexpr size_t kMaxWindowCount = 512;
 
 uint32_t protocol_from_cursor_mode(CursorMode mode)
 {
@@ -105,10 +116,13 @@ struct KwinScreencast::Impl {
 	struct wl_registry *registry = nullptr;
 	struct kde_output_order_v1 *output_order = nullptr;
 	struct zkde_screencast_unstable_v1 *screencast_manager = nullptr;
+	struct org_kde_plasma_window_management *window_manager = nullptr;
 	struct zkde_screencast_stream_unstable_v1 *stream = nullptr;
+	uint32_t window_manager_version = 0;
 
 	std::map<struct wl_output *, OutputInfo> outputs;
 	std::vector<std::string> output_order_names;
+	std::vector<std::string> window_uuids;
 
 	// State for the synchronous start_stream() handshake.
 	bool saw_ready = false;
@@ -123,6 +137,8 @@ struct KwinScreencast::Impl {
 			zkde_screencast_stream_unstable_v1_close(stream);
 		if (screencast_manager)
 			zkde_screencast_unstable_v1_destroy(screencast_manager);
+		if (window_manager)
+			org_kde_plasma_window_management_destroy(window_manager);
 		if (output_order)
 			kde_output_order_v1_destroy(output_order);
 		for (auto &[output, info] : outputs)
@@ -148,11 +164,55 @@ struct KwinScreencast::Impl {
 	static void output_description(void *data, struct wl_output *output, const char *description);
 	static void order_output(void *data, struct kde_output_order_v1 *order, const char *output_name);
 	static void order_done(void *data, struct kde_output_order_v1 *order);
+	static void window_show_desktop_changed(void *data, struct org_kde_plasma_window_management *manager,
+						uint32_t state);
+	static void window_legacy_added(void *data, struct org_kde_plasma_window_management *manager, uint32_t id);
+	static void window_stacking_order(void *data, struct org_kde_plasma_window_management *manager,
+					  struct wl_array *ids);
+	static void window_stacking_order_uuids(void *data, struct org_kde_plasma_window_management *manager,
+						const char *uuids);
+	static void window_added(void *data, struct org_kde_plasma_window_management *manager, uint32_t id,
+				 const char *uuid);
+	static void window_stacking_order_changed(void *data, struct org_kde_plasma_window_management *manager);
 	static void stream_closed(void *data, struct zkde_screencast_stream_unstable_v1 *stream);
 	static void stream_created(void *data, struct zkde_screencast_stream_unstable_v1 *stream, uint32_t node);
 	static void stream_failed(void *data, struct zkde_screencast_stream_unstable_v1 *stream, const char *error);
 	static void stream_serial(void *data, struct zkde_screencast_stream_unstable_v1 *stream, uint32_t serial_hi,
 				  uint32_t serial_lo);
+
+	struct WindowQuery {
+		struct org_kde_plasma_window *proxy = nullptr;
+		WindowInfo info;
+		bool mapped = true;
+		bool initial_state = false;
+	};
+
+	static void query_title_changed(void *data, struct org_kde_plasma_window *window, const char *title);
+	static void query_app_id_changed(void *data, struct org_kde_plasma_window *window, const char *app_id);
+	static void query_state_changed(void *data, struct org_kde_plasma_window *window, uint32_t flags);
+	static void query_virtual_desktop_changed(void *data, struct org_kde_plasma_window *window, int32_t number);
+	static void query_themed_icon_changed(void *data, struct org_kde_plasma_window *window, const char *name);
+	static void query_unmapped(void *data, struct org_kde_plasma_window *window);
+	static void query_initial_state(void *data, struct org_kde_plasma_window *window);
+	static void query_parent_window(void *data, struct org_kde_plasma_window *window,
+					struct org_kde_plasma_window *parent);
+	static void query_geometry(void *data, struct org_kde_plasma_window *window, int32_t x, int32_t y,
+				   uint32_t width, uint32_t height);
+	static void query_icon_changed(void *data, struct org_kde_plasma_window *window);
+	static void query_pid_changed(void *data, struct org_kde_plasma_window *window, uint32_t pid);
+	static void query_virtual_desktop_entered(void *data, struct org_kde_plasma_window *window, const char *id);
+	static void query_virtual_desktop_left(void *data, struct org_kde_plasma_window *window, const char *id);
+	static void query_application_menu(void *data, struct org_kde_plasma_window *window, const char *service_name,
+					   const char *object_path);
+	static void query_activity_entered(void *data, struct org_kde_plasma_window *window, const char *id);
+	static void query_activity_left(void *data, struct org_kde_plasma_window *window, const char *id);
+	static void query_resource_name_changed(void *data, struct org_kde_plasma_window *window,
+						const char *resource_name);
+	static void query_client_geometry(void *data, struct org_kde_plasma_window *window, int32_t x, int32_t y,
+					  uint32_t width, uint32_t height);
+
+	std::optional<KwinScreencast::StreamRequest> wait_for_stream(const std::string &target_name,
+								     const OutputInfo &output);
 
 	size_t arrangement_index(const std::string &name) const
 	{
@@ -177,6 +237,11 @@ void KwinScreencast::Impl::registry_global(void *data, struct wl_registry *reg, 
 	} else if (strcmp(interface, kde_output_order_v1_interface.name) == 0) {
 		self->output_order = static_cast<struct kde_output_order_v1 *>(
 			wl_registry_bind(reg, name, &kde_output_order_v1_interface, 1));
+	} else if (strcmp(interface, org_kde_plasma_window_management_interface.name) == 0 &&
+		   version >= kWindowManagementMinVersion) {
+		self->window_manager_version = std::min(version, kWindowManagementMaxVersion);
+		self->window_manager = static_cast<struct org_kde_plasma_window_management *>(wl_registry_bind(
+			reg, name, &org_kde_plasma_window_management_interface, self->window_manager_version));
 	} else if (strcmp(interface, wl_output_interface.name) == 0) {
 		const uint32_t bind_version = std::min(version, kOutputMaxVersion);
 		auto *output = static_cast<struct wl_output *>(
@@ -253,6 +318,85 @@ void KwinScreencast::Impl::order_output(void *data, struct kde_output_order_v1 *
 
 void KwinScreencast::Impl::order_done(void *, struct kde_output_order_v1 *) {}
 
+void KwinScreencast::Impl::window_show_desktop_changed(void *, struct org_kde_plasma_window_management *, uint32_t) {}
+
+void KwinScreencast::Impl::window_legacy_added(void *, struct org_kde_plasma_window_management *, uint32_t) {}
+
+void KwinScreencast::Impl::window_stacking_order(void *, struct org_kde_plasma_window_management *, struct wl_array *)
+{
+}
+
+void KwinScreencast::Impl::window_stacking_order_uuids(void *, struct org_kde_plasma_window_management *, const char *)
+{
+}
+
+void KwinScreencast::Impl::window_added(void *data, struct org_kde_plasma_window_management *, uint32_t,
+					const char *uuid)
+{
+	auto *self = static_cast<Impl *>(data);
+	if (!uuid || !*uuid || self->window_uuids.size() >= kMaxWindowCount)
+		return;
+	if (std::find(self->window_uuids.begin(), self->window_uuids.end(), uuid) == self->window_uuids.end())
+		self->window_uuids.emplace_back(uuid);
+}
+
+void KwinScreencast::Impl::window_stacking_order_changed(void *, struct org_kde_plasma_window_management *) {}
+
+void KwinScreencast::Impl::query_title_changed(void *data, struct org_kde_plasma_window *, const char *title)
+{
+	static_cast<WindowQuery *>(data)->info.title = title ? title : "";
+}
+
+void KwinScreencast::Impl::query_app_id_changed(void *data, struct org_kde_plasma_window *, const char *app_id)
+{
+	static_cast<WindowQuery *>(data)->info.app_id = app_id ? app_id : "";
+}
+
+void KwinScreencast::Impl::query_state_changed(void *, struct org_kde_plasma_window *, uint32_t) {}
+
+void KwinScreencast::Impl::query_virtual_desktop_changed(void *, struct org_kde_plasma_window *, int32_t) {}
+
+void KwinScreencast::Impl::query_themed_icon_changed(void *, struct org_kde_plasma_window *, const char *) {}
+
+void KwinScreencast::Impl::query_unmapped(void *data, struct org_kde_plasma_window *)
+{
+	static_cast<WindowQuery *>(data)->mapped = false;
+}
+
+void KwinScreencast::Impl::query_initial_state(void *data, struct org_kde_plasma_window *)
+{
+	static_cast<WindowQuery *>(data)->initial_state = true;
+}
+
+void KwinScreencast::Impl::query_parent_window(void *, struct org_kde_plasma_window *, struct org_kde_plasma_window *)
+{
+}
+
+void KwinScreencast::Impl::query_geometry(void *, struct org_kde_plasma_window *, int32_t, int32_t, uint32_t, uint32_t)
+{
+}
+
+void KwinScreencast::Impl::query_icon_changed(void *, struct org_kde_plasma_window *) {}
+
+void KwinScreencast::Impl::query_pid_changed(void *, struct org_kde_plasma_window *, uint32_t) {}
+
+void KwinScreencast::Impl::query_virtual_desktop_entered(void *, struct org_kde_plasma_window *, const char *) {}
+
+void KwinScreencast::Impl::query_virtual_desktop_left(void *, struct org_kde_plasma_window *, const char *) {}
+
+void KwinScreencast::Impl::query_application_menu(void *, struct org_kde_plasma_window *, const char *, const char *) {}
+
+void KwinScreencast::Impl::query_activity_entered(void *, struct org_kde_plasma_window *, const char *) {}
+
+void KwinScreencast::Impl::query_activity_left(void *, struct org_kde_plasma_window *, const char *) {}
+
+void KwinScreencast::Impl::query_resource_name_changed(void *, struct org_kde_plasma_window *, const char *) {}
+
+void KwinScreencast::Impl::query_client_geometry(void *, struct org_kde_plasma_window *, int32_t, int32_t, uint32_t,
+						 uint32_t)
+{
+}
+
 void KwinScreencast::Impl::stream_closed(void *data, struct zkde_screencast_stream_unstable_v1 *)
 {
 	auto *self = static_cast<Impl *>(data);
@@ -325,6 +469,14 @@ bool KwinScreencast::connect_to_compositor(bool setup_permissions, uint32_t sync
 		.output = Impl::order_output,
 		.done = Impl::order_done,
 	};
+	static constexpr org_kde_plasma_window_management_listener window_manager_listener = {
+		.show_desktop_changed = Impl::window_show_desktop_changed,
+		.window = Impl::window_legacy_added,
+		.stacking_order_changed = Impl::window_stacking_order,
+		.stacking_order_uuid_changed = Impl::window_stacking_order_uuids,
+		.window_with_uuid = Impl::window_added,
+		.stacking_order_changed_2 = Impl::window_stacking_order_changed,
+	};
 
 	impl_->registry = wl_display_get_registry(impl_->display);
 	wl_registry_add_listener(impl_->registry, &registry_listener, impl_.get());
@@ -340,6 +492,9 @@ bool KwinScreencast::connect_to_compositor(bool setup_permissions, uint32_t sync
 		wl_output_add_listener(output, &output_listener, impl_.get());
 	if (impl_->output_order)
 		kde_output_order_v1_add_listener(impl_->output_order, &order_listener, impl_.get());
+	if (impl_->window_manager)
+		org_kde_plasma_window_management_add_listener(impl_->window_manager, &window_manager_listener,
+							      impl_.get());
 
 	// Second roundtrip: collect geometry/mode/name/order events.
 	if (!bounded_sync(impl_->display, sync_timeout)) {
@@ -374,6 +529,149 @@ std::vector<OutputInfo> KwinScreencast::list_outputs() const
 	return result;
 }
 
+std::vector<WindowInfo> KwinScreencast::list_windows(std::string *error_out) const
+{
+	if (error_out)
+		error_out->clear();
+	const auto fail = [error_out](const char *message) {
+		if (error_out)
+			*error_out = message;
+		return std::vector<WindowInfo>{};
+	};
+	if (!impl_->window_manager || impl_->window_manager_version < kWindowManagementMinVersion)
+		return fail("KWin does not expose a compatible Plasma window-management interface");
+
+	static constexpr org_kde_plasma_window_listener window_listener = {
+		.title_changed = Impl::query_title_changed,
+		.app_id_changed = Impl::query_app_id_changed,
+		.state_changed = Impl::query_state_changed,
+		.virtual_desktop_changed = Impl::query_virtual_desktop_changed,
+		.themed_icon_name_changed = Impl::query_themed_icon_changed,
+		.unmapped = Impl::query_unmapped,
+		.initial_state = Impl::query_initial_state,
+		.parent_window = Impl::query_parent_window,
+		.geometry = Impl::query_geometry,
+		.icon_changed = Impl::query_icon_changed,
+		.pid_changed = Impl::query_pid_changed,
+		.virtual_desktop_entered = Impl::query_virtual_desktop_entered,
+		.virtual_desktop_left = Impl::query_virtual_desktop_left,
+		.application_menu = Impl::query_application_menu,
+		.activity_entered = Impl::query_activity_entered,
+		.activity_left = Impl::query_activity_left,
+		.resource_name_changed = Impl::query_resource_name_changed,
+		.client_geometry = Impl::query_client_geometry,
+	};
+
+	std::vector<Impl::WindowQuery> queries;
+	queries.reserve(impl_->window_uuids.size());
+	for (const std::string &uuid : impl_->window_uuids) {
+		queries.emplace_back();
+		Impl::WindowQuery &query = queries.back();
+		query.info.uuid = uuid;
+		query.proxy = org_kde_plasma_window_management_get_window_by_uuid(impl_->window_manager, uuid.c_str());
+		if (!query.proxy) {
+			queries.pop_back();
+			continue;
+		}
+		org_kde_plasma_window_add_listener(query.proxy, &window_listener, &query);
+	}
+
+	if (!bounded_sync(impl_->display, std::chrono::milliseconds(250))) {
+		for (Impl::WindowQuery &query : queries) {
+			if (query.proxy)
+				org_kde_plasma_window_destroy(query.proxy);
+		}
+		return fail("KWin did not answer the window-list request");
+	}
+
+	std::vector<WindowInfo> result;
+	result.reserve(queries.size());
+	for (Impl::WindowQuery &query : queries) {
+		if (query.proxy)
+			org_kde_plasma_window_destroy(query.proxy);
+		if (!query.initial_state || !query.mapped)
+			continue;
+		if (query.info.app_id.empty() && query.info.title.empty())
+			continue;
+		if (query.info.uuid.size() > kMaxWindowIdentityFieldBytes ||
+		    query.info.app_id.size() > kMaxWindowIdentityFieldBytes ||
+		    query.info.title.size() > kMaxWindowIdentityFieldBytes)
+			continue;
+		result.push_back(std::move(query.info));
+	}
+
+	std::sort(result.begin(), result.end(), [](const WindowInfo &a, const WindowInfo &b) {
+		return std::tie(a.app_id, a.title, a.uuid) < std::tie(b.app_id, b.title, b.uuid);
+	});
+	return result;
+}
+
+std::optional<KwinScreencast::StreamRequest> KwinScreencast::Impl::wait_for_stream(const std::string &target_name,
+										   const OutputInfo &output)
+{
+	if (!stream) {
+		log_error("[kwin-screencast] KWin did not create a stream object for '%s'", target_name.c_str());
+		return std::nullopt;
+	}
+
+	saw_ready = false;
+	saw_failed = false;
+	saw_closed = false;
+	node_id = 0;
+	object_serial = 0;
+
+	static constexpr zkde_screencast_stream_unstable_v1_listener stream_listener = {
+		.closed = Impl::stream_closed,
+		.created = Impl::stream_created,
+		.failed = Impl::stream_failed,
+		.serial = Impl::stream_serial,
+	};
+	if (zkde_screencast_stream_unstable_v1_add_listener(stream, &stream_listener, this) < 0) {
+		zkde_screencast_stream_unstable_v1_close(stream);
+		stream = nullptr;
+		return std::nullopt;
+	}
+
+	log_info("[kwin-screencast] stream request sent for '%s', waiting for created/failed/closed",
+		 target_name.c_str());
+
+	const auto deadline = std::chrono::steady_clock::now() + kStreamRequestTimeout;
+	while (!saw_ready && !saw_failed && !saw_closed && std::chrono::steady_clock::now() < deadline) {
+		wl_display_flush(display);
+
+		struct pollfd pfd = {};
+		pfd.fd = wl_display_get_fd(display);
+		pfd.events = POLLIN;
+
+		const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+			deadline - std::chrono::steady_clock::now());
+		if (remaining.count() <= 0)
+			break;
+		const int polled = poll(&pfd, 1, static_cast<int>(remaining.count()));
+		if (polled > 0 && (pfd.revents & POLLIN) && wl_display_dispatch(display) < 0) {
+			log_error("[kwin-screencast] dispatch failed while waiting for stream '%s'",
+				  target_name.c_str());
+			zkde_screencast_stream_unstable_v1_close(stream);
+			stream = nullptr;
+			return std::nullopt;
+		}
+	}
+
+	if (!saw_ready) {
+		log_error("[kwin-screencast] stream request timed out or was rejected for '%s'", target_name.c_str());
+		zkde_screencast_stream_unstable_v1_close(stream);
+		stream = nullptr;
+		return std::nullopt;
+	}
+
+	KwinScreencast::StreamRequest request;
+	request.node_id = node_id;
+	request.object_serial = object_serial;
+	request.output = output;
+	request.target_name = target_name;
+	return request;
+}
+
 std::optional<KwinScreencast::StreamRequest> KwinScreencast::start_stream(const std::string &output_name,
 									  CursorMode cursor)
 {
@@ -403,63 +701,37 @@ std::optional<KwinScreencast::StreamRequest> KwinScreencast::start_stream(const 
 		return std::nullopt;
 	}
 
-	impl_->saw_ready = false;
-	impl_->saw_failed = false;
-	impl_->saw_closed = false;
-	impl_->node_id = 0;
-	impl_->object_serial = 0;
-
-	static constexpr zkde_screencast_stream_unstable_v1_listener stream_listener = {
-		.closed = Impl::stream_closed,
-		.created = Impl::stream_created,
-		.failed = Impl::stream_failed,
-		.serial = Impl::stream_serial,
-	};
-
 	impl_->stream = zkde_screencast_unstable_v1_stream_output(impl_->screencast_manager, chosen,
 								  protocol_from_cursor_mode(cursor));
-	zkde_screencast_stream_unstable_v1_add_listener(impl_->stream, &stream_listener, impl_.get());
-	log_info("[kwin-screencast] stream_output sent for '%s', waiting for created/failed/closed",
-		 chosen_info->name.c_str());
+	return impl_->wait_for_stream(chosen_info->name, *chosen_info);
+}
 
-	// Wait synchronously for created/failed/closed.
-	const auto deadline = std::chrono::steady_clock::now() + kStreamRequestTimeout;
-	while (!impl_->saw_ready && !impl_->saw_failed && !impl_->saw_closed &&
-	       std::chrono::steady_clock::now() < deadline) {
-		wl_display_flush(impl_->display);
-
-		struct pollfd pfd = {};
-		pfd.fd = wl_display_get_fd(impl_->display);
-		pfd.events = POLLIN;
-
-		const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-			deadline - std::chrono::steady_clock::now());
-		if (remaining.count() <= 0)
-			break;
-		const int polled = poll(&pfd, 1, (int)remaining.count());
-		if (polled > 0 && (pfd.revents & POLLIN)) {
-			if (wl_display_dispatch(impl_->display) < 0) {
-				log_error("[kwin-screencast] dispatch failed while waiting for stream");
-				zkde_screencast_stream_unstable_v1_close(impl_->stream);
-				impl_->stream = nullptr;
-				return std::nullopt;
-			}
-		}
-	}
-
-	if (!impl_->saw_ready) {
-		log_error("[kwin-screencast] stream request timed out or was rejected for '%s'",
-			  chosen_info->name.c_str());
-		zkde_screencast_stream_unstable_v1_close(impl_->stream);
-		impl_->stream = nullptr;
+std::optional<KwinScreencast::StreamRequest>
+KwinScreencast::start_window_stream(const WindowInfo &window, CursorMode cursor, std::string *error_out)
+{
+	if (!impl_->screencast_manager) {
+		if (error_out)
+			*error_out = "KWin screencasting is unavailable";
 		return std::nullopt;
 	}
 
-	StreamRequest request;
-	request.node_id = impl_->node_id;
-	request.object_serial = impl_->object_serial;
-	request.output = *chosen_info;
-	return request;
+	std::vector<WindowInfo> windows = list_windows(error_out);
+	if (error_out && !error_out->empty())
+		return std::nullopt;
+	const auto selected = select_window_index(windows, window);
+	if (!selected) {
+		if (error_out)
+			*error_out = "selected window is not opened; waiting for it to reappear";
+		log_warning("[kwin-screencast] selected window is not currently open");
+		return std::nullopt;
+	}
+
+	const WindowInfo &chosen = windows[*selected];
+	impl_->stream = zkde_screencast_unstable_v1_stream_window(impl_->screencast_manager, chosen.uuid.c_str(),
+								  protocol_from_cursor_mode(cursor));
+	const std::string target_name = !chosen.title.empty() ? chosen.title
+							      : (!chosen.app_id.empty() ? chosen.app_id : chosen.uuid);
+	return impl_->wait_for_stream(target_name, {});
 }
 
 int KwinScreencast::monitor_fd() const

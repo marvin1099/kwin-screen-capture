@@ -49,7 +49,7 @@
 namespace obskwin::ipc {
 
 constexpr uint32_t kProtocolMagic = 0x4f42534b; // "OBSK"
-constexpr uint32_t kProtocolVersion = 2;
+constexpr uint32_t kProtocolVersion = 3;
 
 /// Upper bound for one framed message payload, strings included.
 constexpr size_t kMaxMessageSize = 65536;
@@ -88,11 +88,16 @@ struct WelcomePayload {};
 struct StartPayload {
 	uint8_t cursor_embedded = 0; ///< 1 = render cursor into frames.
 	uint8_t allow_dmabuf = 0;    ///< 1 = modifier lists below are valid.
-	uint8_t reserved[2] = {};
+	uint8_t capture_window = 0;  ///< 1 = window selector; 0 = output selector.
+	uint8_t reserved = 0;
 	uint32_t output_name_length = 0; ///< Bytes of the name appended here.
+	uint32_t window_uuid_length = 0; ///< Compositor UUID; refreshed after reconnect.
+	uint32_t window_app_id_length = 0;
+	uint32_t window_title_length = 0;
 
-	// Modifier lists follow, each as uint32 count + count * uint64,
-	// in order BGRX, BGRA, RGBA, XRGB210, XBGR210. Counts may be zero.
+	// Target strings follow in output/UUID/app-id/title order. Modifier lists
+	// follow, each as uint32 count + count * uint64, in order BGRX, BGRA,
+	// RGBA, XRGB210, XBGR210. Counts may be zero.
 };
 
 /// Client -> helper: end the current capture (helper stays alive).

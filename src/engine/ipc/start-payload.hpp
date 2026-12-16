@@ -23,7 +23,7 @@
 
 namespace obskwin::ipc {
 
-constexpr size_t kMaxOutputNameBytes = 4096;
+constexpr size_t kMaxTargetStringBytes = 4096;
 constexpr uint32_t kMaxModifierCount = 256;
 
 inline bool encode_start_payload(const CaptureSettings &settings, std::vector<uint8_t> &payload,
@@ -34,14 +34,24 @@ inline bool encode_start_payload(const CaptureSettings &settings, std::vector<ui
 			*error_out = message;
 		return false;
 	};
-	if (settings.output_name.size() > kMaxOutputNameBytes || settings.output_name.find('\0') != std::string::npos)
-		return fail("configured output name exceeds protocol limits");
+	const std::array<std::string_view, 4> names = {
+		settings.output_name,
+		settings.window.uuid,
+		settings.window.app_id,
+		settings.window.title,
+	};
+	for (const std::string_view name : names) {
+		if (name.size() > kMaxTargetStringBytes || name.find('\0') != std::string_view::npos)
+			return fail("configured target string exceeds protocol limits");
+	}
 
 	const std::array<const std::vector<uint64_t> *, 5> lists = {
 		&settings.bgrx_modifiers,    &settings.bgra_modifiers,    &settings.rgba_modifiers,
 		&settings.xrgb210_modifiers, &settings.xbgr210_modifiers,
 	};
-	size_t total_size = sizeof(StartPayload) + settings.output_name.size();
+	size_t total_size = sizeof(StartPayload);
+	for (const std::string_view name : names)
+		total_size += name.size();
 	for (const auto *list : lists) {
 		if (list->size() > kMaxModifierCount)
 			return fail("DMA-BUF modifier list exceeds protocol limits");
@@ -56,14 +66,20 @@ inline bool encode_start_payload(const CaptureSettings &settings, std::vector<ui
 	StartPayload request;
 	request.cursor_embedded = settings.cursor == CursorMode::Embedded ? 1 : 0;
 	request.allow_dmabuf = settings.allow_dmabuf ? 1 : 0;
+	request.capture_window = settings.capture_window ? 1 : 0;
 	request.output_name_length = static_cast<uint32_t>(settings.output_name.size());
+	request.window_uuid_length = static_cast<uint32_t>(settings.window.uuid.size());
+	request.window_app_id_length = static_cast<uint32_t>(settings.window.app_id.size());
+	request.window_title_length = static_cast<uint32_t>(settings.window.title.size());
 	payload.resize(total_size);
 	size_t at = 0;
 	std::memcpy(payload.data(), &request, sizeof(request));
 	at += sizeof(request);
-	if (!settings.output_name.empty()) {
-		std::memcpy(payload.data() + at, settings.output_name.data(), settings.output_name.size());
-		at += settings.output_name.size();
+	for (const std::string_view name : names) {
+		if (!name.empty()) {
+			std::memcpy(payload.data() + at, name.data(), name.size());
+			at += name.size();
+		}
 	}
 	for (const auto *list : lists) {
 		const uint32_t count = static_cast<uint32_t>(list->size());
@@ -91,21 +107,40 @@ inline std::optional<CaptureSettings> decode_start_payload(std::span<const uint8
 
 	StartPayload request;
 	std::memcpy(&request, payload.data(), sizeof(request));
-	if (request.cursor_embedded > 1 || request.allow_dmabuf > 1 || request.reserved[0] != 0 ||
-	    request.reserved[1] != 0 || request.output_name_length > kMaxOutputNameBytes)
-		return fail("start request contains invalid flags or output name length");
+	const std::array<uint32_t, 4> lengths = {
+		request.output_name_length,
+		request.window_uuid_length,
+		request.window_app_id_length,
+		request.window_title_length,
+	};
+	if (request.cursor_embedded > 1 || request.allow_dmabuf > 1 || request.capture_window > 1 ||
+	    request.reserved != 0)
+		return fail("start request contains invalid flags");
+	for (const uint32_t length : lengths) {
+		if (length > kMaxTargetStringBytes)
+			return fail("start request contains an oversized target string");
+	}
 
 	size_t at = sizeof(request);
-	if (request.output_name_length > payload.size() - at)
-		return fail("start request is truncated in its output name");
-
 	CaptureSettings settings;
 	settings.cursor = request.cursor_embedded ? CursorMode::Embedded : CursorMode::Hidden;
 	settings.allow_dmabuf = request.allow_dmabuf != 0;
-	settings.output_name.assign(reinterpret_cast<const char *>(payload.data() + at), request.output_name_length);
-	if (settings.output_name.find('\0') != std::string::npos)
-		return fail("start request contains an invalid output name");
-	at += request.output_name_length;
+	settings.capture_window = request.capture_window != 0;
+	std::array<std::string *, 4> target_strings = {
+		&settings.output_name,
+		&settings.window.uuid,
+		&settings.window.app_id,
+		&settings.window.title,
+	};
+	for (size_t i = 0; i < lengths.size(); ++i) {
+		const size_t length = lengths[i];
+		if (length > payload.size() - at)
+			return fail("start request is truncated in its target strings");
+		target_strings[i]->assign(reinterpret_cast<const char *>(payload.data() + at), length);
+		if (target_strings[i]->find('\0') != std::string::npos)
+			return fail("start request contains an invalid target string");
+		at += length;
+	}
 
 	std::array<std::vector<uint64_t> *, 5> lists = {
 		&settings.bgrx_modifiers,    &settings.bgra_modifiers,    &settings.rgba_modifiers,

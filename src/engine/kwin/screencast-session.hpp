@@ -33,9 +33,9 @@ namespace obskwin {
  * @brief Direct KWin screencast session over Wayland.
  *
  * Owns a private wl_display connection, binds KWin's private
- * zkde_screencast_unstable_v1 extension (plus kde_output_order_v1 and the
- * outputs), enumerates monitors and requests PipeWire-backed capture
- * streams. No xdg-desktop-portal involved.
+ * zkde_screencast_unstable_v1 extension (plus kde_output_order_v1,
+ * plasma_window_management, and the outputs), enumerates monitors/windows
+ * and requests PipeWire-backed capture streams. No xdg-desktop-portal involved.
  *
  * Threading contract:
  *  - connect_to_compositor() / start_stream() run on the caller's thread.
@@ -67,6 +67,9 @@ public:
 	 */
 	std::vector<OutputInfo> list_outputs() const;
 
+	/** Current KWin windows, with compositor UUIDs and persistent identities. */
+	std::vector<WindowInfo> list_windows(std::string *error_out = nullptr) const;
+
 	/**
 	 * @brief Result of a successful start_stream().
 	 */
@@ -74,6 +77,7 @@ public:
 		uint32_t node_id = 0;       ///< PipeWire node id streaming this output.
 		uint64_t object_serial = 0; ///< Stable serial (protocol v6+); 0 when absent.
 		OutputInfo output;
+		std::string target_name;
 	};
 
 	/**
@@ -88,6 +92,15 @@ public:
 	 * @return std::nullopt on error (diagnostics are logged).
 	 */
 	std::optional<StreamRequest> start_stream(const std::string &output_name, CursorMode cursor);
+
+	/**
+	 * @brief Request capture of the selected application window.
+	 *
+	 * Resolves the saved UUID/app-id/title to a current window UUID on every
+	 * attempt so the selection survives the window being closed and reopened.
+	 */
+	std::optional<StreamRequest> start_window_stream(const WindowInfo &window, CursorMode cursor,
+							 std::string *error_out = nullptr);
 
 	/**
 	 * @brief File descriptor carrying Wayland events during an active stream.

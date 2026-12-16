@@ -39,6 +39,17 @@ std::vector<OutputInfo> CaptureSession::enumerate_outputs()
 	return probe.list_outputs();
 }
 
+std::vector<WindowInfo> CaptureSession::enumerate_windows(std::string *error_out)
+{
+	KwinScreencast probe;
+	if (!probe.connect_to_compositor(false, 250)) {
+		if (error_out)
+			*error_out = "cannot connect to the Wayland compositor";
+		return {};
+	}
+	return probe.list_windows(error_out);
+}
+
 void CaptureSession::forward_error(const std::string &message)
 {
 	log_warning("[session] capture error: %s", message.c_str());
@@ -53,7 +64,7 @@ void CaptureSession::forward_error(const std::string &message)
 }
 
 bool CaptureSession::start(const CaptureSettings &settings, FrameCallback on_frame, ErrorCallback on_error,
-			   std::string *error_out)
+			   std::string *error_out, FormatCallback on_format)
 {
 	const auto fail = [this, &error_out](std::string reason) {
 		stop();
@@ -90,9 +101,15 @@ bool CaptureSession::start(const CaptureSettings &settings, FrameCallback on_fra
 	if (!wayland_->kwin_detected())
 		return fail("compositor does not offer KWin screencasting; not a Plasma session?");
 
-	auto request = wayland_->start_stream(settings_.output_name, settings_.cursor);
-	if (!request.has_value())
-		return fail("KWin refused the screencast request");
+	std::string request_error;
+	auto request = settings_.capture_window
+			       ? wayland_->start_window_stream(settings_.window, settings_.cursor, &request_error)
+			       : wayland_->start_stream(settings_.output_name, settings_.cursor);
+	if (!request.has_value()) {
+		if (request_error.empty())
+			request_error = "KWin refused the screencast request";
+		return fail(request_error);
+	}
 
 	ExternalEventSource wayland_events;
 	wayland_events.fd = wayland_->monitor_fd();
@@ -102,12 +119,13 @@ bool CaptureSession::start(const CaptureSettings &settings, FrameCallback on_fra
 
 	if (!consumer_.start(
 		    request->node_id, request->object_serial, settings_.format_capabilities(), wayland_events,
-		    std::move(on_frame), [this](const std::string &message) { forward_error(message); }, error_out)) {
+		    std::move(on_frame), std::move(on_format),
+		    [this](const std::string &message) { forward_error(message); }, error_out)) {
 		stop();
 		return false;
 	}
 
-	log_info("[session] capturing '%s' (node %u)", request->output.name.c_str(), request->node_id);
+	log_info("[session] capturing '%s' (node %u)", request->target_name.c_str(), request->node_id);
 	return true;
 }
 

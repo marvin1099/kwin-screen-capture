@@ -7,6 +7,7 @@
 
 #include "engine/ipc/start-payload.hpp"
 #include "engine/kwin/output-selection.hpp"
+#include "engine/kwin/window-selection.hpp"
 
 namespace {
 
@@ -19,7 +20,9 @@ bool check(bool condition, const char *description)
 
 bool same_settings(const obskwin::CaptureSettings &a, const obskwin::CaptureSettings &b)
 {
-	return a.output_name == b.output_name && a.cursor == b.cursor && a.allow_dmabuf == b.allow_dmabuf &&
+	return a.capture_window == b.capture_window && a.output_name == b.output_name &&
+	       a.window.uuid == b.window.uuid && a.window.app_id == b.window.app_id &&
+	       a.window.title == b.window.title && a.cursor == b.cursor && a.allow_dmabuf == b.allow_dmabuf &&
 	       a.bgrx_modifiers == b.bgrx_modifiers && a.bgra_modifiers == b.bgra_modifiers &&
 	       a.rgba_modifiers == b.rgba_modifiers && a.xrgb210_modifiers == b.xrgb210_modifiers &&
 	       a.xbgr210_modifiers == b.xbgr210_modifiers;
@@ -30,7 +33,9 @@ bool test_start_payload()
 	using namespace obskwin;
 	using namespace obskwin::ipc;
 	CaptureSettings original;
+	original.capture_window = true;
 	original.output_name = "DP-1";
+	original.window = {.uuid = "uuid-1", .app_id = "org.example.Editor", .title = "notes: draft"};
 	original.cursor = CursorMode::Hidden;
 	original.allow_dmabuf = true;
 	original.bgrx_modifiers = {0, 0x1234};
@@ -38,6 +43,13 @@ bool test_start_payload()
 	original.rgba_modifiers = {0xfeed};
 	original.xrgb210_modifiers = {0x202};
 	original.xbgr210_modifiers = {0x303, 0x404};
+	if (!check(original.format_capabilities().allow_dmabuf, "window capture retains supported DMA-BUF transport"))
+		return false;
+	CaptureSettings display_settings = original;
+	display_settings.capture_window = false;
+	if (!check(display_settings.format_capabilities().allow_dmabuf,
+		   "display capture retains supported DMA-BUF transport"))
+		return false;
 
 	std::vector<uint8_t> payload;
 	std::string error;
@@ -62,21 +74,22 @@ bool test_start_payload()
 	malformed = payload;
 	StartPayload request;
 	std::memcpy(&request, malformed.data(), sizeof(request));
-	request.cursor_embedded = 2;
+	request.capture_window = 2;
 	std::memcpy(malformed.data(), &request, sizeof(request));
-	if (!check(!decode_start_payload(malformed, &error), "invalid boolean flags are rejected"))
+	if (!check(!decode_start_payload(malformed, &error), "invalid capture target flags are rejected"))
 		return false;
 
 	malformed = payload;
 	std::memcpy(&request, payload.data(), sizeof(request));
-	request.output_name_length = static_cast<uint32_t>(kMaxOutputNameBytes + 1);
+	request.output_name_length = static_cast<uint32_t>(kMaxTargetStringBytes + 1);
 	std::memcpy(malformed.data(), &request, sizeof(request));
 	if (!check(!decode_start_payload(malformed, &error), "oversized output names are rejected"))
 		return false;
 
 	malformed = payload;
 	std::memcpy(&request, payload.data(), sizeof(request));
-	const size_t first_modifier_count = sizeof(request) + request.output_name_length;
+	const size_t first_modifier_count = sizeof(request) + request.output_name_length + request.window_uuid_length +
+					    request.window_app_id_length + request.window_title_length;
 	const uint32_t too_many = kMaxModifierCount + 1;
 	std::memcpy(malformed.data() + first_modifier_count, &too_many, sizeof(too_many));
 	if (!check(!decode_start_payload(malformed, &error), "oversized modifier lists are rejected"))
@@ -88,10 +101,54 @@ bool test_start_payload()
 		return false;
 
 	invalid = original;
-	invalid.output_name.assign(kMaxOutputNameBytes + 1, 'x');
-	if (!check(!encode_start_payload(invalid, malformed, &error), "encoder rejects oversized output names"))
+	invalid.window.title.assign(kMaxTargetStringBytes + 1, 'x');
+	if (!check(!encode_start_payload(invalid, malformed, &error), "encoder rejects oversized window titles"))
 		return false;
 	return true;
+}
+
+bool test_window_selection()
+{
+	using namespace obskwin;
+	const std::vector<WindowInfo> windows = {
+		{.uuid = "uuid-editor", .app_id = "org.example.Editor", .title = "notes"},
+		{.uuid = "uuid-browser", .app_id = "org.example.Browser", .title = "Project"},
+	};
+	const WindowInfo saved = {.uuid = "closed-uuid", .app_id = "org.example.Editor", .title = "notes"};
+	const auto restored = select_window_index(windows, saved);
+	if (!check(restored == 0, "closed window resolves to its exact persistent identity"))
+		return false;
+
+	const auto reopened = select_window_index(
+		{{.uuid = "new-editor-uuid", .app_id = "org.example.Editor", .title = "notes"}}, saved);
+	if (!check(reopened == 0, "reopened window resolves to its new compositor UUID"))
+		return false;
+
+	const WindowInfo changed_title = {.uuid = "closed-uuid", .app_id = "org.example.Editor", .title = "old title"};
+	const auto unique_app = select_window_index(
+		{{.uuid = "new-editor-uuid", .app_id = "org.example.Editor", .title = "new title"}}, changed_title);
+	if (!check(unique_app == 0, "unique app id restores a window when its title changes"))
+		return false;
+
+	const auto ambiguous_app =
+		select_window_index({{.uuid = "one", .app_id = "org.example.Editor", .title = "one"},
+				     {.uuid = "two", .app_id = "org.example.Editor", .title = "two"}},
+				    changed_title);
+	if (!check(!ambiguous_app, "ambiguous app-id matches do not redirect to another window"))
+		return false;
+	const auto duplicate_identity =
+		select_window_index({{.uuid = "one", .app_id = "org.example.Editor", .title = "notes"},
+				     {.uuid = "two", .app_id = "org.example.Editor", .title = "notes"}},
+				    saved);
+	if (!check(!duplicate_identity, "duplicate app/title windows require a live UUID match"))
+		return false;
+
+	const std::string encoded = encode_window_target(saved);
+	const auto decoded = decode_window_target(encoded);
+	return check(decoded.has_value(), "window target round-trips through OBS list values") &&
+	       check(decoded->uuid == saved.uuid && decoded->app_id == saved.app_id && decoded->title == saved.title,
+		     "window target encoding preserves UUID, app id, and title") &&
+	       check(!decode_window_target("not-a-window-target"), "malformed window target is rejected");
 }
 
 bool test_output_selection()
@@ -120,5 +177,5 @@ bool test_output_selection()
 
 int main()
 {
-	return test_start_payload() && test_output_selection() ? 0 : 1;
+	return test_start_payload() && test_output_selection() && test_window_selection() ? 0 : 1;
 }

@@ -19,6 +19,7 @@
 
 #include "kwin-source.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -26,6 +27,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include <obs-module.h>
@@ -33,6 +35,7 @@
 
 #include "../engine/capture-session.hpp"
 #include "../engine/ipc/helper-client.hpp"
+#include "../engine/kwin/window-selection.hpp"
 #include "../engine/log.hpp"
 #include "../plugin-support.h"
 
@@ -43,6 +46,7 @@ using obskwin::CaptureSession;
 using obskwin::CaptureSettings;
 using obskwin::CursorMode;
 using obskwin::OutputInfo;
+using obskwin::WindowInfo;
 using obskwin::VideoFrameView;
 using obskwin::VideoPixelFormat;
 using obskwin::ipc::HelperClient;
@@ -190,14 +194,19 @@ struct KwinSource {
 	/// Serializes spawn/destroy so worker joins never race each other.
 	std::mutex lifecycle_mutex;
 	CaptureSettings settings;
-	bool use_helper = false; ///< Run the capture inside a helper process.
-	bool active = false;     ///< Between activate()/deactivate().
-	uint64_t generation = 0; ///< Invalidates superseded start attempts.
+	bool use_helper = false;                ///< Run the capture inside a helper process.
+	bool properties_capture_window = false; ///< Draft mode while the properties dialog is open.
+	bool active = false;                    ///< Between activate()/deactivate().
+	uint64_t generation = 0;                ///< Invalidates superseded start attempts.
 	std::unique_ptr<CaptureSession> session;
 	std::unique_ptr<HelperClient> helper;
 	std::thread worker;
-	bool worker_done = true;   ///< Set after a start attempt returns.
-	bool session_dead = false; ///< Engine reported fatal; drop at next tick.
+	bool worker_done = true;           ///< Set after a start attempt returns.
+	bool session_dead = false;         ///< Engine reported fatal; drop at next tick.
+	bool clear_render_pending = false; ///< Render texture must be released on the OBS thread.
+	bool properties_refresh_pending = false;
+	bool window_capture_state_known = false;
+	bool window_capture_available = false;
 	std::string last_error;
 	uint64_t retry_at_ns = 0;
 
@@ -209,13 +218,27 @@ struct KwinSource {
 	gs_texture_t *texture = nullptr; ///< Currently displayed content.
 	bool texture_is_dmabuf = false;
 	VideoPixelFormat texture_format = VideoPixelFormat::BGRX;
-	uint32_t out_width = 0; ///< Size of @p texture.
-	uint32_t out_height = 0;
+	uint32_t stream_width = 0; ///< Latest size reported by the active PipeWire stream.
+	uint32_t stream_height = 0;
+	uint32_t texture_width = 0; ///< Allocated texture size; DMA-BUF storage grows but does not shrink.
+	uint32_t texture_height = 0;
+	uint32_t texture_content_width = 0; ///< Pixel extent currently copied into @p texture.
+	uint32_t texture_content_height = 0;
 	bool logged_dmabuf_success = false;
 	bool logged_shm_upload = false;
 	bool logged_first_render = false;
 	uint32_t dmabuf_failures = 0;
 };
+
+/// Record a window-capture availability transition; caller holds self->lock.
+void set_window_capture_available(KwinSource *self, bool available)
+{
+	if (self->window_capture_state_known && self->window_capture_available == available)
+		return;
+	self->window_capture_state_known = true;
+	self->window_capture_available = available;
+	self->properties_refresh_pending = true;
+}
 
 /**
  * Drop back to shared memory transport after repeated import failures.
@@ -233,6 +256,7 @@ void request_dmabuf_fallback(KwinSource *self)
 	self->last_error = "DMA-BUF import failed repeatedly; falling back to shared memory";
 	self->retry_at_ns = now_ns();
 	self->session_dead = true;
+	self->clear_render_pending = true;
 }
 
 enum gs_color_format gs_format(VideoPixelFormat format)
@@ -254,6 +278,39 @@ enum gs_color_format gs_format(VideoPixelFormat format)
 	return GS_UNKNOWN;
 }
 
+// Sample the EGL import as OBS would when drawing it directly. A raw texture
+// copy can bypass the imported image's component mapping.
+void snapshot_dmabuf(gs_texture_t *destination, gs_texture_t *imported, uint32_t width, uint32_t height)
+{
+	gs_texture_t *previous_target = gs_get_render_target();
+	gs_zstencil_t *previous_depth = gs_get_zstencil_target();
+	const auto previous_space = gs_get_color_space();
+	const bool previous_srgb = gs_framebuffer_srgb_enabled();
+
+	gs_viewport_push();
+	gs_projection_push();
+	gs_matrix_push();
+	gs_blend_state_push();
+	gs_set_render_target(destination, nullptr);
+	gs_enable_framebuffer_srgb(false);
+	gs_set_viewport(0, 0, static_cast<int>(width), static_cast<int>(height));
+	gs_ortho(0.0f, static_cast<float>(width), 0.0f, static_cast<float>(height), -100.0f, 100.0f);
+	gs_matrix_identity();
+	gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
+
+	gs_effect_t *effect = obs_get_base_effect(OBS_EFFECT_DEFAULT);
+	gs_effect_set_texture(gs_effect_get_param_by_name(effect, "image"), imported);
+	while (gs_effect_loop(effect, "Draw"))
+		gs_draw_sprite(imported, 0, 0, 0);
+
+	gs_set_render_target_with_color_space(previous_target, previous_depth, previous_space);
+	gs_enable_framebuffer_srgb(previous_srgb);
+	gs_blend_state_pop();
+	gs_matrix_pop();
+	gs_projection_pop();
+	gs_viewport_pop();
+}
+
 /**
  * Upload or import one delivered frame into the displayed texture.
  *
@@ -267,10 +324,16 @@ void present_frame(KwinSource *self, const VideoFrameView &view)
 	if (color == GS_UNKNOWN || view.width == 0 || view.height == 0)
 		return;
 
+	{
+		std::scoped_lock render(self->render_lock);
+		self->stream_width = view.width;
+		self->stream_height = view.height;
+	}
+
 	if (view.dmabuf_planes > 0) {
 		// GPU buffer path: import as a texture. The fds stay open
 		// until the next process cycle - far beyond this synchronous
-		// import.
+		// import and GPU-side copy into our own texture.
 		const bool use_modifiers = view.drm_modifier != kDrmModifierInvalid;
 		uint64_t modifiers[4];
 		for (uint32_t p = 0; p < view.dmabuf_planes; ++p)
@@ -289,38 +352,73 @@ void present_frame(KwinSource *self, const VideoFrameView &view)
 				request_dmabuf_fallback(self);
 			return;
 		}
+
+		const auto storage_format = color == GS_R10G10B10A2 ? color : GS_RGBA;
+		std::scoped_lock render(self->render_lock);
+		const bool compatible = self->texture && self->texture_is_dmabuf && self->texture_format == view.format;
+		if (!compatible || self->texture_width < view.width || self->texture_height < view.height) {
+			const uint32_t capacity_width = compatible ? std::max(self->texture_width, view.width)
+								   : view.width;
+			const uint32_t capacity_height = compatible ? std::max(self->texture_height, view.height)
+								    : view.height;
+			// Do not retain the imported PipeWire buffer as the source
+			// texture: PipeWire may recycle it while OBS is still drawing.
+			// Snapshot it into a reusable OBS-owned render target instead.
+			// Keep its allocation while the window shrinks so each resize
+			// step does not force another GPU texture allocation.
+			gs_texture_t *replacement = gs_texture_create(capacity_width, capacity_height, storage_format,
+								      1, nullptr, GS_RENDER_TARGET);
+			if (!replacement) {
+				gs_texture_destroy(imported);
+				const uint32_t failures = ++self->dmabuf_failures;
+				if (failures == 1)
+					obskwin::log_warning("[source] could not allocate owned DMA-BUF copy texture");
+				else if (failures == 5)
+					request_dmabuf_fallback(self);
+				return;
+			}
+
+			gs_texture_destroy(self->texture);
+			self->texture = replacement;
+			self->texture_is_dmabuf = true;
+			self->texture_format = view.format;
+			self->texture_width = capacity_width;
+			self->texture_height = capacity_height;
+			self->texture_content_width = 0;
+			self->texture_content_height = 0;
+		}
+
+		snapshot_dmabuf(self->texture, imported, view.width, view.height);
+		gs_texture_destroy(imported);
+		self->texture_content_width = view.width;
+		self->texture_content_height = view.height;
 		self->dmabuf_failures = 0;
 		if (!self->logged_dmabuf_success) {
 			self->logged_dmabuf_success = true;
-			obskwin::log_info("[source] dmabuf texture imported (modifier 0x%llx, %u plane/s)",
-					  (unsigned long long)view.drm_modifier, view.dmabuf_planes);
+			obskwin::log_info(
+				"[source] dmabuf frame sampled into OBS-owned texture (modifier 0x%llx, %u plane/s)",
+				(unsigned long long)view.drm_modifier, view.dmabuf_planes);
 		}
-
-		std::scoped_lock render(self->render_lock);
-		gs_texture_destroy(self->texture);
-		self->texture = imported;
-		self->texture_is_dmabuf = true;
-		self->out_width = view.width;
-		self->out_height = view.height;
 		return;
 	}
 
 	// Shared memory path: upload the pixels into a reusable texture.
 	std::scoped_lock render(self->render_lock);
 	const bool stale = !self->texture || self->texture_is_dmabuf || self->texture_format != view.format ||
-			   self->out_width != view.width || self->out_height != view.height;
+			   self->texture_width != view.width || self->texture_height != view.height;
 	if (stale) {
-		gs_texture_destroy(self->texture);
 		// GS_DYNAMIC is mandatory for later gs_texture_set_image
 		// updates; without it libobs refuses to map the texture and
 		// it stays zero-filled (fully transparent).
-		self->texture = gs_texture_create(view.width, view.height, color, 1, nullptr, GS_DYNAMIC);
+		gs_texture_t *replacement = gs_texture_create(view.width, view.height, color, 1, nullptr, GS_DYNAMIC);
+		if (!replacement)
+			return;
+		gs_texture_destroy(self->texture);
+		self->texture = replacement;
 		self->texture_is_dmabuf = false;
 		self->texture_format = view.format;
-		self->out_width = self->texture ? view.width : 0;
-		self->out_height = self->texture ? view.height : 0;
-		if (!self->texture)
-			return;
+		self->texture_width = view.width;
+		self->texture_height = view.height;
 	}
 	if (!self->logged_shm_upload) {
 		self->logged_shm_upload = true;
@@ -328,6 +426,8 @@ void present_frame(KwinSource *self, const VideoFrameView &view)
 				  view.stride);
 	}
 	gs_texture_set_image(self->texture, static_cast<const uint8_t *>(view.data), view.stride, false);
+	self->texture_content_width = view.width;
+	self->texture_content_height = view.height;
 }
 
 void deliver_frame(KwinSource *self, const VideoFrameView &view)
@@ -359,8 +459,29 @@ void run_attempt(KwinSource *self, uint64_t generation, const CaptureSettings &a
 			std::scoped_lock lock(source->lock);
 			if (!source->active || source->generation != generation)
 				return;
+			if (source->session_dead)
+				return;
 		}
 		deliver_frame(source, view);
+	};
+	const auto on_format = [target, generation](uint32_t width, uint32_t height) {
+		std::scoped_lock target_lock(target->mutex);
+		KwinSource *source = target->source;
+		if (!source || target->generation != generation)
+			return;
+		{
+			std::scoped_lock lock(source->lock);
+			if (!source->active || source->generation != generation || source->session_dead)
+				return;
+		}
+
+		// PipeWire can announce a new size before the first frame from its
+		// replacement buffer pool arrives. Expose that size immediately, but
+		// keep drawing the old texture at its native pixels until it catches
+		// up; video_render crops or pads instead of scaling it.
+		std::scoped_lock render(source->render_lock);
+		source->stream_width = width;
+		source->stream_height = height;
 	};
 	const auto on_error = [target, generation](const std::string &message) {
 		// Fatal errors surface on engine threads where tearing down
@@ -376,13 +497,17 @@ void run_attempt(KwinSource *self, uint64_t generation, const CaptureSettings &a
 		source->last_error = message;
 		source->retry_at_ns = now_ns();
 		source->session_dead = true;
+		source->clear_render_pending = true;
+		if (source->settings.capture_window)
+			set_window_capture_available(source, false);
 	};
 
 	bool ok;
 	if (use_helper) {
 		ok = helper->start(attempt_settings, on_frame, on_error, &error);
 	} else {
-		ok = session->start(attempt_settings, std::move(on_frame), std::move(on_error), &error);
+		ok = session->start(attempt_settings, std::move(on_frame), std::move(on_error), &error,
+				    std::move(on_format));
 	}
 
 	std::scoped_lock lock(self->lock);
@@ -399,10 +524,16 @@ void run_attempt(KwinSource *self, uint64_t generation, const CaptureSettings &a
 		}
 		// An asynchronous error may arrive before start() returns. Do
 		// not erase it here; the owner thread will tear this attempt down.
-		if (!self->session_dead)
+		if (!self->session_dead) {
 			self->last_error.clear();
+			if (attempt_settings.capture_window)
+				set_window_capture_available(self, true);
+		}
 	} else {
 		self->last_error = error;
+		self->clear_render_pending = true;
+		if (attempt_settings.capture_window)
+			set_window_capture_available(self, false);
 		obskwin::log_warning("[source] attempt failed: %s", error.c_str());
 		self->retry_at_ns = now_ns() + nanoseconds(kRetryDelay);
 	}
@@ -475,8 +606,12 @@ void release_render_state(KwinSource *self)
 	std::scoped_lock render(self->render_lock);
 	gs_texture_destroy(self->texture);
 	self->texture = nullptr;
-	self->out_width = 0;
-	self->out_height = 0;
+	self->stream_width = 0;
+	self->stream_height = 0;
+	self->texture_width = 0;
+	self->texture_height = 0;
+	self->texture_content_width = 0;
+	self->texture_content_height = 0;
 }
 
 void apply_settings(KwinSource *self, obs_data_t *settings);
@@ -582,7 +717,13 @@ void deactivate(void *data)
 
 void apply_settings(KwinSource *self, obs_data_t *settings)
 {
-	self->settings.output_name = obs_data_get_string(settings, "output");
+	self->settings.capture_window = obs_data_get_bool(settings, "capture_window");
+	self->properties_capture_window = self->settings.capture_window;
+	const char *output_name = obs_data_get_string(settings, "output");
+	self->settings.output_name = output_name ? output_name : "";
+	const char *window_target = obs_data_get_string(settings, "window_target");
+	const auto decoded_window = obskwin::decode_window_target(window_target ? window_target : "");
+	self->settings.window = decoded_window.value_or(WindowInfo{});
 	self->settings.cursor = obs_data_get_bool(settings, "capture_cursor") ? CursorMode::Embedded
 									      : CursorMode::Hidden;
 	const bool use_helper = obs_data_get_bool(settings, "use_helper");
@@ -621,11 +762,19 @@ void video_tick(void *data, float)
 	std::unique_ptr<CaptureSession> dead_session;
 	std::unique_ptr<HelperClient> dead_helper;
 	bool had_dead_capture = false;
+	bool clear_render = false;
+	bool refresh_properties = false;
+	obs_source_t *source = nullptr;
 	{
 		std::scoped_lock lock(self->lock);
 		if (!self->active)
 			return;
 
+		clear_render = self->clear_render_pending;
+		self->clear_render_pending = false;
+		refresh_properties = self->properties_refresh_pending;
+		self->properties_refresh_pending = false;
+		source = self->source;
 		if (self->session_dead && (self->session || self->helper)) {
 			dead_session = std::move(self->session);
 			dead_helper = std::move(self->helper);
@@ -635,6 +784,13 @@ void video_tick(void *data, float)
 	}
 	dead_session.reset();
 	dead_helper.reset();
+	if (clear_render) {
+		obs_enter_graphics();
+		release_render_state(self);
+		obs_leave_graphics();
+	}
+	if (refresh_properties && source)
+		obs_source_update_properties(source);
 	if (had_dead_capture)
 		return; // Restart on the next tick.
 
@@ -647,15 +803,84 @@ void video_tick(void *data, float)
 		spawn_attempt(self);
 }
 
-obs_properties_t *get_properties(void *)
+std::string format_window_label(const WindowInfo &window)
+{
+	std::string label = window.title;
+	if (label.empty())
+		label = window.app_id;
+	if (!window.app_id.empty() && !window.title.empty())
+		label += " (" + window.app_id + ")";
+	if (label.empty())
+		label = window.uuid;
+	return label;
+}
+
+bool capture_window_modified(void *data, obs_properties_t *props, obs_property_t *, obs_data_t *settings)
+{
+	const bool capture_window = obs_data_get_bool(settings, "capture_window");
+	if (data) {
+		auto *self = static_cast<KwinSource *>(data);
+		std::scoped_lock lock(self->lock);
+		self->properties_capture_window = capture_window;
+	}
+	obs_property_t *output_status = obs_properties_get(props, "output_status");
+	obs_property_t *window_status = obs_properties_get(props, "window_status");
+	const char *output_status_text = output_status ? obs_property_description(output_status) : nullptr;
+	const char *window_status_text = window_status ? obs_property_description(window_status) : nullptr;
+	obs_property_set_visible(obs_properties_get(props, "output"), !capture_window);
+	obs_property_set_visible(output_status, !capture_window && output_status_text && *output_status_text);
+	obs_property_set_visible(obs_properties_get(props, "window_target"), capture_window);
+	obs_property_set_visible(window_status, capture_window && window_status_text && *window_status_text);
+	obs_property_set_visible(obs_properties_get(props, "use_helper"), !capture_window);
+	// OBS rebuilds the property widgets when this returns true. The draft
+	// mode above lets get_properties() preserve the user's unsaved toggle.
+	return true;
+}
+
+obs_property_t *add_info_status(obs_properties_t *props, const char *key, const char *text, bool warning)
+{
+	obs_property_t *status = obs_properties_add_text(props, key, text, OBS_TEXT_INFO);
+	if (warning)
+		obs_property_text_set_info_type(status, OBS_TEXT_INFO_WARNING);
+	return status;
+}
+
+obs_properties_t *get_properties(void *data)
 {
 	obs_properties_t *props = obs_properties_create();
+
+	bool capture_window = false;
+	bool window_capture_live = false;
+	std::string selected_output;
+	WindowInfo selected_window;
+	if (data) {
+		auto *self = static_cast<KwinSource *>(data);
+		std::scoped_lock lock(self->lock);
+		capture_window = self->properties_capture_window;
+		window_capture_live = self->settings.capture_window && self->window_capture_state_known &&
+				      self->window_capture_available;
+		selected_output = self->settings.output_name;
+		selected_window = self->settings.window;
+	}
+
+	obs_property_t *window_toggle =
+		obs_properties_add_bool(props, "capture_window", obs_module_text("Capture.Window"));
+	obs_property_set_long_description(window_toggle, obs_module_text("Capture.Window.Tooltip"));
+	obs_property_set_modified_callback2(window_toggle, capture_window_modified, data);
 
 	obs_property_t *outputs = obs_properties_add_list(props, "output", obs_module_text("Display"),
 							  OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
 	obs_property_set_long_description(outputs, obs_module_text("Display.Tooltip"));
 
+	obs_property_list_add_string(outputs, obs_module_text("Display.Default"), "");
 	const std::vector<OutputInfo> found = CaptureSession::enumerate_outputs();
+	const bool output_present = std::any_of(found.begin(), found.end(), [&selected_output](const OutputInfo &info) {
+		return info.name == selected_output;
+	});
+	if (!selected_output.empty() && !output_present) {
+		const std::string label = selected_output + " (" + obs_module_text("Display.Unplugged") + ")";
+		obs_property_list_add_string(outputs, label.c_str(), selected_output.c_str());
+	}
 	for (const OutputInfo &info : found) {
 		std::string label = info.name;
 		if (!info.description.empty())
@@ -664,23 +889,76 @@ obs_properties_t *get_properties(void *)
 		obs_property_list_add_string(outputs, label.c_str(), info.name.c_str());
 	}
 
-	if (found.empty()) {
-		obs_property_t *status = obs_properties_add_text(props, "status", "", OBS_TEXT_INFO);
-		obs_property_text_set_info_type(status, OBS_TEXT_INFO_WARNING);
-		obs_property_set_long_description(status, obs_module_text("Status.NoDisplays"));
+	obs_property_t *output_status = add_info_status(
+		props, "output_status", found.empty() ? obs_module_text("Status.NoDisplays") : "", true);
+	obs_property_set_visible(output_status, found.empty());
+
+	obs_property_t *window_target = obs_properties_add_list(props, "window_target", obs_module_text("Window"),
+								OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+	obs_property_set_long_description(window_target, obs_module_text("Window.Tooltip"));
+	obs_property_list_add_string(window_target, obs_module_text("Window.Select"), "");
+
+	std::string window_list_error;
+	const std::vector<WindowInfo> windows = CaptureSession::enumerate_windows(&window_list_error);
+	const auto selected_window_index = obskwin::select_window_index(windows, selected_window);
+	std::unordered_map<std::string, size_t> duplicate_labels;
+	for (const WindowInfo &window : windows)
+		++duplicate_labels[format_window_label(window)];
+	bool selected_window_present = false;
+	for (size_t i = 0; i < windows.size(); ++i) {
+		const WindowInfo &window = windows[i];
+		const bool selected = selected_window_index && *selected_window_index == i;
+		const std::string key = obskwin::encode_window_target(selected ? selected_window : window);
+		std::string label = format_window_label(window);
+		if (duplicate_labels[label] > 1)
+			label += " [" + window.uuid.substr(0, std::min<size_t>(8, window.uuid.size())) + "]";
+		obs_property_list_add_string(window_target, label.c_str(), key.c_str());
+		selected_window_present |= selected;
 	}
+	if (!selected_window.uuid.empty() || !selected_window.app_id.empty() || !selected_window.title.empty()) {
+		if (!selected_window_present) {
+			// A live capture is authoritative if the short-lived property
+			// probe races KWin's window-list update during close/reopen.
+			const char *status = window_capture_live
+						     ? nullptr
+						     : (window_list_error.empty()
+								? obs_module_text("Window.NotOpened")
+								: obs_module_text("Window.ListUnavailable"));
+			const std::string label = status ? format_window_label(selected_window) + " (" + status + ")"
+							 : format_window_label(selected_window);
+			const std::string key = obskwin::encode_window_target(selected_window);
+			obs_property_list_add_string(window_target, label.c_str(), key.c_str());
+		}
+	}
+	const bool window_list_unavailable = !window_list_error.empty();
+	const bool no_windows = windows.empty() && selected_window.uuid.empty() && selected_window.app_id.empty() &&
+				selected_window.title.empty() && !window_list_unavailable;
+	obs_property_t *window_status =
+		add_info_status(props, "window_status",
+				window_list_unavailable ? obs_module_text("Status.WindowListUnavailable")
+							: (no_windows ? obs_module_text("Status.NoWindows") : ""),
+				window_list_unavailable);
+	obs_property_set_visible(window_status, window_list_unavailable || no_windows);
+	if (window_list_unavailable)
+		obs_property_set_long_description(window_status, window_list_error.c_str());
 
 	// Returning true makes the frontend rebuild this dialog via
-	// get_properties(), which re-probes the output list above.
+	// get_properties(), which re-probes the output and window lists above.
 	obs_properties_add_button2(
 		props, "refresh", obs_module_text("Refresh.Button"),
 		[](obs_properties_t *, obs_property_t *, void *) { return true; }, nullptr);
+
+	obs_property_set_visible(outputs, !capture_window);
+	obs_property_set_visible(output_status, !capture_window && found.empty());
+	obs_property_set_visible(window_target, capture_window);
+	obs_property_set_visible(window_status, capture_window && (window_list_unavailable || no_windows));
 
 	obs_property_t *cursor = obs_properties_add_bool(props, "capture_cursor", obs_module_text("Capture.Cursor"));
 	obs_property_set_long_description(cursor, obs_module_text("Cursor.Tooltip"));
 
 	obs_property_t *helper = obs_properties_add_bool(props, "use_helper", obs_module_text("Capture.OBS"));
 	obs_property_set_long_description(helper, obs_module_text("Helper.Tooltip"));
+	obs_property_set_visible(helper, !capture_window);
 
 	obs_properties_add_text(props, "description", obs_module_text("Description"), OBS_TEXT_INFO);
 
@@ -689,7 +967,9 @@ obs_properties_t *get_properties(void *)
 
 void get_defaults(obs_data_t *settings)
 {
+	obs_data_set_default_bool(settings, "capture_window", false);
 	obs_data_set_default_string(settings, "output", "");
+	obs_data_set_default_string(settings, "window_target", "");
 	obs_data_set_default_bool(settings, "capture_cursor", true);
 	obs_data_set_default_bool(settings, "use_helper", false);
 }
@@ -699,17 +979,35 @@ void video_render(void *data, gs_effect_t *)
 	auto *self = static_cast<KwinSource *>(data);
 
 	gs_texture_t *texture;
+	uint32_t texture_width;
+	uint32_t texture_height;
+	uint32_t texture_content_width;
+	uint32_t texture_content_height;
+	uint32_t stream_width;
+	uint32_t stream_height;
 	{
 		std::scoped_lock render(self->render_lock);
 		texture = self->texture;
+		texture_width = self->texture_width;
+		texture_height = self->texture_height;
+		texture_content_width = self->texture_content_width;
+		texture_content_height = self->texture_content_height;
+		stream_width = self->stream_width;
+		stream_height = self->stream_height;
 	}
 	if (!texture)
 		return;
 
+	const uint32_t draw_width = std::min(texture_content_width, stream_width);
+	const uint32_t draw_height = std::min(texture_content_height, stream_height);
+	if (draw_width == 0 || draw_height == 0)
+		return;
+
 	if (!self->logged_first_render) {
 		self->logged_first_render = true;
-		obskwin::log_info("[source] first video_render: texture=%p %ux%u", (void *)texture, self->out_width,
-				  self->out_height);
+		obskwin::log_info("[source] first video_render: texture=%p capacity=%ux%u content=%ux%u stream=%ux%u",
+				  (void *)texture, texture_width, texture_height, texture_content_width,
+				  texture_content_height, stream_width, stream_height);
 	}
 
 	// CUSTOM_DRAW sources are called with a null effect by libobs and are
@@ -725,7 +1023,7 @@ void video_render(void *data, gs_effect_t *)
 	gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
 
 	while (gs_effect_loop(default_effect, "Draw"))
-		gs_draw_sprite(texture, 0, 0, 0);
+		gs_draw_sprite_subregion(texture, 0, 0, 0, draw_width, draw_height);
 
 	gs_blend_state_pop();
 }
@@ -734,14 +1032,14 @@ uint32_t get_width(void *data)
 {
 	auto *self = static_cast<KwinSource *>(data);
 	std::scoped_lock render(self->render_lock);
-	return self->out_width;
+	return self->stream_width;
 }
 
 uint32_t get_height(void *data)
 {
 	auto *self = static_cast<KwinSource *>(data);
 	std::scoped_lock render(self->render_lock);
-	return self->out_height;
+	return self->stream_height;
 }
 
 } // namespace

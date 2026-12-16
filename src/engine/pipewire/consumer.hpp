@@ -74,6 +74,7 @@ class PipeWireConsumer {
 public:
 	using FrameCallback = std::function<void(const VideoFrameView &)>;
 	using ErrorCallback = std::function<void(const std::string &)>;
+	using FormatCallback = std::function<void(uint32_t, uint32_t)>;
 
 	PipeWireConsumer();
 	~PipeWireConsumer();
@@ -90,14 +91,16 @@ public:
 	 * @param caps          Graphics-side DMA-BUF import capabilities.
 	 * @param external      Optional external event source to integrate.
 	 * @param on_frame      Frame sink, invoked on the loop thread.
+	 * @param on_format     Invoked on the loop thread when PipeWire reports new stream dimensions,
+	 *                      before frames from the replacement pool are delivered.
 	 * @param on_error      Fatal error sink, invoked at most once.
 	 * @param error_out     Receives the failure reason when returning false.
 	 * @return true once the stream is connecting; runtime failures are
 	 *         reported asynchronously through @p on_error afterwards.
 	 */
 	bool start(uint32_t node_id, uint64_t object_serial, const StreamFormatCapabilities &caps,
-		   const ExternalEventSource &external, FrameCallback on_frame, ErrorCallback on_error,
-		   std::string *error_out);
+		   const ExternalEventSource &external, FrameCallback on_frame, FormatCallback on_format,
+		   ErrorCallback on_error, std::string *error_out);
 
 	/**
 	 * @brief Stop streaming and release all PipeWire resources.
