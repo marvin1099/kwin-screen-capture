@@ -37,7 +37,9 @@ namespace obskwin {
  */
 struct CaptureSettings {
 	bool capture_window = false;
+	bool capture_region = false;
 	std::string output_name; ///< Exact output name; empty selects the first.
+	CaptureRegion region;    ///< Logical rectangle relative to output_name.
 	WindowInfo window;       ///< UUID plus persistent application/title selector.
 	CursorMode cursor = CursorMode::Embedded;
 

@@ -91,7 +91,8 @@ public:
 	 * @param cursor Cursor rendering mode requested from the compositor.
 	 * @return std::nullopt on error (diagnostics are logged).
 	 */
-	std::optional<StreamRequest> start_stream(const std::string &output_name, CursorMode cursor);
+	std::optional<StreamRequest> start_stream(const std::string &output_name, CursorMode cursor,
+						  const CaptureRegion *region = nullptr);
 
 	/**
 	 * @brief Request capture of the selected application window.

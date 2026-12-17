@@ -104,7 +104,8 @@ bool CaptureSession::start(const CaptureSettings &settings, FrameCallback on_fra
 	std::string request_error;
 	auto request = settings_.capture_window
 			       ? wayland_->start_window_stream(settings_.window, settings_.cursor, &request_error)
-			       : wayland_->start_stream(settings_.output_name, settings_.cursor);
+			       : wayland_->start_stream(settings_.output_name, settings_.cursor,
+							settings_.capture_region ? &settings_.region : nullptr);
 	if (!request.has_value()) {
 		if (request_error.empty())
 			request_error = "KWin refused the screencast request";

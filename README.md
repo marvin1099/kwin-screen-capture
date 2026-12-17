@@ -60,6 +60,9 @@ The archive contains the plugin and its helper binary; no build step needed.
 
 - Monitor and individual-window capture straight from the compositor (SDR,
   packed RGB)
+- Optional per-monitor region capture for screen mode, with a dimmed drag
+  selector, editable logical X/Y/width/height coordinates, and a full-monitor
+  Reset; window capture remains window-relative and is not cropped
 - Per-source **Capture window** checkbox switches the target selector. The
   selected monitor and window are remembered independently; unplugged
   monitors and closed windows remain selected and restore when they return
@@ -69,7 +72,8 @@ The archive contains the plugin and its helper binary; no build step needed.
   so KWin's screencast filter no longer hides OBS itself; enable it to
   record OBS while it records the screen (see below)
 - Cursor rendered into the stream or hidden entirely
-- Outputs ordered by KDE's user-visible arrangement (`kde_output_order_v1`)
+- **Priority N monitor** aliases follow KDE's user-visible output order
+  (`kde_output_order_v1`), alongside explicit physical-monitor choices
 - Automatic retry when the compositor ends a stream
 - First-class support for KWin's interface permission system
 - 10-bit formats are plumbed through the capture/import path, but HDR is
@@ -82,6 +86,7 @@ The archive contains the plugin and its helper binary; no build step needed.
 - OBS Studio 28+ (libobs), tested against 32.x
 - PipeWire 0.3.49+
 - wayland-client 1.20+
+- Qt 6 Widgets and D-Bus (region selector)
 - KWin's Plasma window-management protocol v17+ for window capture
 - A working Wayland session; capture uses KWin's private protocol directly,
   not xdg-desktop-portal
@@ -95,10 +100,28 @@ doesn't overwrite the other choice. If a selected target is absent, its list
 entry remains visible as **Monitor unplugged** or **Not opened**; the saved
 window is resolved again when its app window reopens.
 
+## Capturing a screen region
+
+Leave **Capture window** disabled, select a monitor or a **Priority N monitor**
+alias, then enable **Capture region**. **Select region** opens a dimmed
+ScreenShot2 image of that monitor; drag a rectangle to crop it. The logical
+X/Y/width/height fields can also be edited directly. Region coordinates and the
+enabled state are saved per physical monitor, so changing the display choice
+does not reuse another monitor's crop. **Reset** stores the full monitor and
+disables cropping. Uncheck **Capture region** to return to the full selected
+monitor. The region is sent to KWin through `stream_region`; captured frames
+continue to use the existing PipeWire and DMA-BUF/shared-memory paths.
+
+The selector requires KWin's restricted ScreenShot2 D-Bus interface in
+addition to the screencast protocol. On first use, the plugin creates or updates
+user-level copies of desktop entries matching OBS, preserving their other
+contents while adding the two required interface declarations. This lets KWin's
+first-match permission lookup see the grant without changing system-wide files.
+
 ## Building (Arch)
 
 ```sh
-sudo pacman -S --needed base-devel cmake ninja pkgconf obs-studio pipewire wayland
+sudo pacman -S --needed base-devel cmake ninja pkgconf obs-studio pipewire wayland qt6-base
 cmake --preset linux-default
 cmake --build cmake-build-linux
 ```
@@ -137,8 +160,9 @@ properties to work around this:
 - The plugin spawns `obs-kwin-capture-helper` (installed next to the
   plugin `.so`) and delegates the whole capture pipeline to it.
 - The helper owns the Wayland session and PipeWire stream; frames travel
-  to OBS over a private Unix socket as DMA-BUF file descriptors or shared
-  memory, preserving GPU import without a CPU pixel copy.
+  to OBS over a private Unix socket as DMA-BUF file descriptors when
+  negotiated, or through shared-memory staging otherwise. The DMA-BUF path
+  preserves GPU import without CPU pixel readback.
 - Buffer circulation is paced with explicit acknowledgements so exactly
   one frame is ever in flight.
 - The helper exits automatically when OBS dies (socket EOF), so no orphan
@@ -159,11 +183,16 @@ binary. The plugin handles this automatically:
 2. Otherwise the process maintains its own dedicated entry under
    `$XDG_DATA_HOME/applications/` pointing at its executable (OBS in direct
    mode, the helper executable in helper mode).
-   Existing `.desktop` files (of OBS or any other application) are never
-   modified or shadowed, so user and administrator customizations stay
-   intact. The first capture after a fresh entry may be delayed ~3 seconds
-   while KWin picks up the new file; stale entries from removed
-   binaries are pruned automatically.
+   This screencast-only path does not modify existing application entries.
+   The first capture after a fresh entry may be delayed ~3 seconds while KWin
+   picks up the new file; stale entries from removed binaries are pruned
+   automatically.
+
+The region selector also uses KWin's ScreenShot2 D-Bus interface. Because
+KWin uses the first matching desktop service for this permission, selecting a
+region creates or updates user-level copies of matching application entries
+with the required declarations. The original system-wide desktop files are not
+modified, and other metadata in the user entries is preserved.
 
 To disable these checks completely (not recommended):
 
@@ -178,7 +207,8 @@ src/
 ├── plugin-main.c              Module entry point (registers the source)
 ├── plugin-support.{h,c.in}    libobs logging boilerplate
 ├── source/
-│   └── kwin-source.cpp        obs_source_info, properties UI, frame delivery
+│   ├── kwin-source.cpp        obs_source_info, properties UI, frame delivery
+│   └── region-selector.*      KWin ScreenShot2 dimmed region picker
 ├── helper/
 │   └── helper-main.cpp        Standalone capture process (helper mode)
 └── engine/                    Capture engine (no direct <obs.h> includes)
@@ -215,8 +245,9 @@ Wayland protocol marshalling code is generated at build time with
 - Resizing a captured window can produce distorted frames. This has also
   been observed with portal-based capture and remains unresolved; this
   release does not apply a KWin compositor workaround.
-- Region capture (`stream_region`) is a natural next step; the engine already
-  speaks the required protocol version.
+- The private KWin region/output coordinate APIs may vary across Plasma
+  releases; region selection currently relies on KWin's ScreenShot2 interface
+  and KDE's reported logical output geometry.
 - HDR/10-bit import is not currently verified. Tested KWin 6.7 publishes
   only 8-bit (`BGRx`/`BGRA`) screencast formats even when an output runs in
   PQ; the plugin offers packed 10-bit formats if KWin negotiates them, but

@@ -44,6 +44,12 @@ inline bool encode_start_payload(const CaptureSettings &settings, std::vector<ui
 		if (name.size() > kMaxTargetStringBytes || name.find('\0') != std::string_view::npos)
 			return fail("configured target string exceeds protocol limits");
 	}
+	if (settings.capture_region &&
+	    (settings.region.x < 0 || settings.region.y < 0 || settings.region.width == 0 ||
+	     settings.region.height == 0))
+		return fail("configured capture region is invalid");
+	if (settings.capture_window && settings.capture_region)
+		return fail("region capture is only supported for screen targets");
 
 	const std::array<const std::vector<uint64_t> *, 5> lists = {
 		&settings.bgrx_modifiers,    &settings.bgra_modifiers,    &settings.rgba_modifiers,
@@ -67,10 +73,15 @@ inline bool encode_start_payload(const CaptureSettings &settings, std::vector<ui
 	request.cursor_embedded = settings.cursor == CursorMode::Embedded ? 1 : 0;
 	request.allow_dmabuf = settings.allow_dmabuf ? 1 : 0;
 	request.capture_window = settings.capture_window ? 1 : 0;
+	request.capture_region = settings.capture_region ? 1 : 0;
 	request.output_name_length = static_cast<uint32_t>(settings.output_name.size());
 	request.window_uuid_length = static_cast<uint32_t>(settings.window.uuid.size());
 	request.window_app_id_length = static_cast<uint32_t>(settings.window.app_id.size());
 	request.window_title_length = static_cast<uint32_t>(settings.window.title.size());
+	request.region_x = settings.region.x;
+	request.region_y = settings.region.y;
+	request.region_width = settings.region.width;
+	request.region_height = settings.region.height;
 	payload.resize(total_size);
 	size_t at = 0;
 	std::memcpy(payload.data(), &request, sizeof(request));
@@ -114,8 +125,13 @@ inline std::optional<CaptureSettings> decode_start_payload(std::span<const uint8
 		request.window_title_length,
 	};
 	if (request.cursor_embedded > 1 || request.allow_dmabuf > 1 || request.capture_window > 1 ||
-	    request.reserved != 0)
+	    request.capture_region > 1)
 		return fail("start request contains invalid flags");
+	if (request.capture_region &&
+	    (request.region_x < 0 || request.region_y < 0 || request.region_width == 0 || request.region_height == 0))
+		return fail("start request contains an invalid capture region");
+	if (request.capture_window && request.capture_region)
+		return fail("start request combines a window target with a screen region");
 	for (const uint32_t length : lengths) {
 		if (length > kMaxTargetStringBytes)
 			return fail("start request contains an oversized target string");
@@ -126,6 +142,13 @@ inline std::optional<CaptureSettings> decode_start_payload(std::span<const uint8
 	settings.cursor = request.cursor_embedded ? CursorMode::Embedded : CursorMode::Hidden;
 	settings.allow_dmabuf = request.allow_dmabuf != 0;
 	settings.capture_window = request.capture_window != 0;
+	settings.capture_region = request.capture_region != 0;
+	settings.region = {
+		.x = request.region_x,
+		.y = request.region_y,
+		.width = request.region_width,
+		.height = request.region_height,
+	};
 	std::array<std::string *, 4> target_strings = {
 		&settings.output_name,
 		&settings.window.uuid,

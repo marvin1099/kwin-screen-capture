@@ -63,6 +63,7 @@ find_path(
 
 pkg_check_modules(PIPEWIRE REQUIRED IMPORTED_TARGET libpipewire-0.3>=0.3.49)
 pkg_check_modules(WAYLAND_CLIENT REQUIRED IMPORTED_TARGET wayland-client>=1.20)
+find_package(Qt6 REQUIRED COMPONENTS DBus Widgets)
 
 find_program(WAYLAND_SCANNER_EXE NAMES wayland-scanner REQUIRED)
 message(STATUS "wayland-scanner: ${WAYLAND_SCANNER_EXE}")
@@ -155,10 +156,11 @@ set(PLUGIN_SOURCES
     # engine log routing into blog()
     src/source/log-host.cpp
     # OBS source integration
-    src/source/kwin-source.cpp)
+    src/source/kwin-source.cpp
+    src/source/region-selector.cpp)
 
 add_library(${PROJECT_NAME} MODULE ${PLUGIN_SOURCES})
-target_link_libraries(${PROJECT_NAME} PRIVATE obskwin_engine ${LIBOBS_LIBRARIES})
+target_link_libraries(${PROJECT_NAME} PRIVATE obskwin_engine Qt6::DBus Qt6::Widgets ${LIBOBS_LIBRARIES})
 
 target_compile_definitions(${PROJECT_NAME} PRIVATE PLUGIN_FQDN="${PROJECT_FQDN}")
 

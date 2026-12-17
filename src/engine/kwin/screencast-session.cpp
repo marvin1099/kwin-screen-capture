@@ -118,6 +118,7 @@ struct KwinScreencast::Impl {
 	struct zkde_screencast_unstable_v1 *screencast_manager = nullptr;
 	struct org_kde_plasma_window_management *window_manager = nullptr;
 	struct zkde_screencast_stream_unstable_v1 *stream = nullptr;
+	uint32_t screencast_version = 0;
 	uint32_t window_manager_version = 0;
 
 	std::map<struct wl_output *, OutputInfo> outputs;
@@ -224,6 +225,26 @@ struct KwinScreencast::Impl {
 	}
 };
 
+namespace {
+
+void update_logical_output_size(OutputInfo &info)
+{
+	if (info.width <= 0 || info.height <= 0)
+		return;
+
+	int32_t width = info.width;
+	int32_t height = info.height;
+	// wl_output_transform enum values 1, 3, 5, and 7 rotate the mode by 90°.
+	if (info.transform == 1 || info.transform == 3 || info.transform == 5 || info.transform == 7)
+		std::swap(width, height);
+
+	const int32_t scale = std::max<int32_t>(1, info.scale);
+	info.logical_width = (width + scale - 1) / scale;
+	info.logical_height = (height + scale - 1) / scale;
+}
+
+} // namespace
+
 void KwinScreencast::Impl::registry_global(void *data, struct wl_registry *reg, uint32_t name, const char *interface,
 					   uint32_t version)
 {
@@ -233,6 +254,7 @@ void KwinScreencast::Impl::registry_global(void *data, struct wl_registry *reg, 
 		const uint32_t bind_version = std::min(version, kScreencastMaxVersion);
 		self->screencast_manager = static_cast<struct zkde_screencast_unstable_v1 *>(
 			wl_registry_bind(reg, name, &zkde_screencast_unstable_v1_interface, bind_version));
+		self->screencast_version = bind_version;
 		log_info("[kwin-screencast] bound zkde_screencast_unstable_v1 v%u", bind_version);
 	} else if (strcmp(interface, kde_output_order_v1_interface.name) == 0) {
 		self->output_order = static_cast<struct kde_output_order_v1 *>(
@@ -271,6 +293,8 @@ void KwinScreencast::Impl::output_geometry(void *data, struct wl_output *output,
 	if (it != self->outputs.end()) {
 		it->second.x = x;
 		it->second.y = y;
+		it->second.transform = transform;
+		update_logical_output_size(it->second);
 	}
 }
 
@@ -287,12 +311,21 @@ void KwinScreencast::Impl::output_mode(void *data, struct wl_output *output, uin
 	if (it != self->outputs.end()) {
 		it->second.width = width;
 		it->second.height = height;
+		update_logical_output_size(it->second);
 	}
 }
 
 void KwinScreencast::Impl::output_done(void *, struct wl_output *) {}
 
-void KwinScreencast::Impl::output_scale(void *, struct wl_output *, int32_t) {}
+void KwinScreencast::Impl::output_scale(void *data, struct wl_output *output, int32_t factor)
+{
+	auto *self = static_cast<Impl *>(data);
+	auto it = self->outputs.find(output);
+	if (it != self->outputs.end()) {
+		it->second.scale = std::max<int32_t>(1, factor);
+		update_logical_output_size(it->second);
+	}
+}
 
 void KwinScreencast::Impl::output_name(void *data, struct wl_output *output, const char *name)
 {
@@ -673,7 +706,8 @@ std::optional<KwinScreencast::StreamRequest> KwinScreencast::Impl::wait_for_stre
 }
 
 std::optional<KwinScreencast::StreamRequest> KwinScreencast::start_stream(const std::string &output_name,
-									  CursorMode cursor)
+									  CursorMode cursor,
+									  const CaptureRegion *region)
 {
 	if (!impl_->screencast_manager) {
 		log_error("[kwin-screencast] compositor does not offer zkde_screencast_unstable_v1; "
@@ -701,8 +735,26 @@ std::optional<KwinScreencast::StreamRequest> KwinScreencast::start_stream(const 
 		return std::nullopt;
 	}
 
-	impl_->stream = zkde_screencast_unstable_v1_stream_output(impl_->screencast_manager, chosen,
-								  protocol_from_cursor_mode(cursor));
+	if (region) {
+		if (impl_->screencast_version < 3) {
+			log_error("[kwin-screencast] compositor does not support region streams");
+			return std::nullopt;
+		}
+		const auto workspace_region = translate_region_to_workspace(*chosen_info, *region);
+		if (!workspace_region) {
+			log_error("[kwin-screencast] requested region is invalid or exceeds KWin's coordinate limits");
+			return std::nullopt;
+		}
+		const double requested_scale =
+			impl_->screencast_version >= 5 ? 0.0 : static_cast<double>(std::max<int32_t>(1, chosen_info->scale));
+		const wl_fixed_t scale = wl_fixed_from_double(requested_scale);
+		impl_->stream = zkde_screencast_unstable_v1_stream_region(
+			impl_->screencast_manager, workspace_region->x, workspace_region->y, workspace_region->width,
+			workspace_region->height, scale, protocol_from_cursor_mode(cursor));
+	} else {
+		impl_->stream = zkde_screencast_unstable_v1_stream_output(impl_->screencast_manager, chosen,
+									  protocol_from_cursor_mode(cursor));
+	}
 	return impl_->wait_for_stream(chosen_info->name, *chosen_info);
 }
 

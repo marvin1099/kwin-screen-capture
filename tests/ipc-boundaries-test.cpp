@@ -21,6 +21,8 @@ bool check(bool condition, const char *description)
 bool same_settings(const obskwin::CaptureSettings &a, const obskwin::CaptureSettings &b)
 {
 	return a.capture_window == b.capture_window && a.output_name == b.output_name &&
+	       a.capture_region == b.capture_region && a.region.x == b.region.x && a.region.y == b.region.y &&
+	       a.region.width == b.region.width && a.region.height == b.region.height &&
 	       a.window.uuid == b.window.uuid && a.window.app_id == b.window.app_id &&
 	       a.window.title == b.window.title && a.cursor == b.cursor && a.allow_dmabuf == b.allow_dmabuf &&
 	       a.bgrx_modifiers == b.bgrx_modifiers && a.bgra_modifiers == b.bgra_modifiers &&
@@ -33,8 +35,9 @@ bool test_start_payload()
 	using namespace obskwin;
 	using namespace obskwin::ipc;
 	CaptureSettings original;
-	original.capture_window = true;
+	original.capture_region = true;
 	original.output_name = "DP-1";
+	original.region = {.x = 16, .y = 24, .width = 640, .height = 360};
 	original.window = {.uuid = "uuid-1", .app_id = "org.example.Editor", .title = "notes: draft"};
 	original.cursor = CursorMode::Hidden;
 	original.allow_dmabuf = true;
@@ -43,16 +46,25 @@ bool test_start_payload()
 	original.rgba_modifiers = {0xfeed};
 	original.xrgb210_modifiers = {0x202};
 	original.xbgr210_modifiers = {0x303, 0x404};
-	if (!check(original.format_capabilities().allow_dmabuf, "window capture retains supported DMA-BUF transport"))
+	if (!check(original.format_capabilities().allow_dmabuf, "capture settings retain supported DMA-BUF transport"))
 		return false;
 	CaptureSettings display_settings = original;
-	display_settings.capture_window = false;
 	if (!check(display_settings.format_capabilities().allow_dmabuf,
 		   "display capture retains supported DMA-BUF transport"))
 		return false;
 
 	std::vector<uint8_t> payload;
 	std::string error;
+	CaptureSettings window_settings = original;
+	window_settings.capture_region = false;
+	window_settings.capture_window = true;
+	if (!check(encode_start_payload(window_settings, payload, &error), "window capture without a region encodes"))
+		return false;
+	const auto decoded_window = decode_start_payload(payload, &error);
+	if (!check(decoded_window && same_settings(window_settings, *decoded_window),
+		   "window capture remains supported without a screen region"))
+		return false;
+
 	if (!check(encode_start_payload(original, payload, &error), "valid capture settings encode") ||
 	    !check(payload.size() <= kMaxMessageSize, "encoded payload stays under the message limit"))
 		return false;
@@ -81,6 +93,20 @@ bool test_start_payload()
 
 	malformed = payload;
 	std::memcpy(&request, payload.data(), sizeof(request));
+	request.capture_region = 2;
+	std::memcpy(malformed.data(), &request, sizeof(request));
+	if (!check(!decode_start_payload(malformed, &error), "invalid region flags are rejected"))
+		return false;
+
+	malformed = payload;
+	std::memcpy(&request, payload.data(), sizeof(request));
+	request.capture_window = 1;
+	std::memcpy(malformed.data(), &request, sizeof(request));
+	if (!check(!decode_start_payload(malformed, &error), "window and region targets cannot be combined"))
+		return false;
+
+	malformed = payload;
+	std::memcpy(&request, payload.data(), sizeof(request));
 	request.output_name_length = static_cast<uint32_t>(kMaxTargetStringBytes + 1);
 	std::memcpy(malformed.data(), &request, sizeof(request));
 	if (!check(!decode_start_payload(malformed, &error), "oversized output names are rejected"))
@@ -103,6 +129,14 @@ bool test_start_payload()
 	invalid = original;
 	invalid.window.title.assign(kMaxTargetStringBytes + 1, 'x');
 	if (!check(!encode_start_payload(invalid, malformed, &error), "encoder rejects oversized window titles"))
+		return false;
+	invalid = original;
+	invalid.region.width = 0;
+	if (!check(!encode_start_payload(invalid, malformed, &error), "encoder rejects an empty active region"))
+		return false;
+	invalid = original;
+	invalid.capture_window = true;
+	if (!check(!encode_start_payload(invalid, malformed, &error), "encoder rejects a region on a window target"))
 		return false;
 	return true;
 }
@@ -165,12 +199,28 @@ bool test_output_selection()
 	const auto missing_configured = select_output_index(outputs, arrangement, "DP-9");
 	const auto fallback = select_output_index(outputs, {}, "");
 	const auto none = select_output_index({}, arrangement, "");
+	const auto priority_one = output_name_for_selector({outputs[2], outputs[0], outputs[1]}, "");
+	const auto priority_two =
+		output_name_for_selector({outputs[2], outputs[0], outputs[1]}, "priority:2");
+	const auto unknown_priority =
+		output_name_for_selector({outputs[2], outputs[0], outputs[1]}, "priority:4");
+	const auto workspace_region = translate_region_to_workspace(
+		outputs[2], CaptureRegion{.x = 25, .y = 40, .width = 320, .height = 200});
+	const auto invalid_region =
+		translate_region_to_workspace(outputs[2], CaptureRegion{.x = -1, .y = 0, .width = 10, .height = 10});
 
 	return check(selected_configured == 1, "configured output is selected exactly") &&
 	       check(selected_default == 2, "default output follows compositor arrangement") &&
 	       check(!missing_configured.has_value(), "missing configured output does not fall back") &&
 	       check(fallback == 2, "outputs without arrangement data use the left-most display") &&
-	       check(!none.has_value(), "empty output list has no selection");
+	       check(!none.has_value(), "empty output list has no selection") &&
+	       check(priority_one == "eDP-1", "Priority 1 follows KDE's ordered output list") &&
+	       check(priority_two == "DP-1", "Priority N follows KDE's ordered output list") &&
+	       check(!unknown_priority, "an unavailable priority alias does not select another display") &&
+	       check(workspace_region && workspace_region->x == -1895 && workspace_region->y == 40 &&
+			     workspace_region->width == 320 && workspace_region->height == 200,
+		     "output-relative regions translate to logical workspace coordinates") &&
+	       check(!invalid_region, "negative output-relative region coordinates are rejected");
 }
 
 } // namespace

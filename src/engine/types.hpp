@@ -43,6 +43,20 @@ struct OutputInfo {
 	int32_t y = 0;           ///< Layout position Y (compositor coordinates).
 	int32_t width = 0;       ///< Current mode width in pixels.
 	int32_t height = 0;      ///< Current mode height in pixels.
+	int32_t scale = 1;       ///< wl_output integer scale.
+	int32_t transform = 0;   ///< wl_output transform enum value.
+	int32_t logical_width = 0;
+	int32_t logical_height = 0;
+};
+
+/**
+ * @brief A screen region in logical coordinates relative to one output.
+ */
+struct CaptureRegion {
+	int32_t x = 0;
+	int32_t y = 0;
+	uint32_t width = 0;
+	uint32_t height = 0;
 };
 
 /**

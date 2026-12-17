@@ -20,12 +20,19 @@
 #include "kwin-source.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <tuple>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -33,16 +40,29 @@
 #include <obs-module.h>
 #include <util/platform.h>
 
+#include <QEventLoop>
+#include <QMessageBox>
+#include <QProgressDialog>
+#include <QTimer>
+
+#ifdef emit
+#undef emit
+#endif
+
 #include "../engine/capture-session.hpp"
 #include "../engine/ipc/helper-client.hpp"
+#include "../engine/kwin/output-selection.hpp"
+#include "../engine/kwin/permission.hpp"
 #include "../engine/kwin/window-selection.hpp"
 #include "../engine/log.hpp"
 #include "../plugin-support.h"
+#include "region-selector.hpp"
 
 namespace {
 
 using namespace std::chrono_literals;
 using obskwin::CaptureSession;
+using obskwin::CaptureRegion;
 using obskwin::CaptureSettings;
 using obskwin::CursorMode;
 using obskwin::OutputInfo;
@@ -181,6 +201,11 @@ struct CallbackTarget {
 	uint64_t generation = 0;
 };
 
+struct RegionSettings {
+	bool enabled = false;
+	CaptureRegion region;
+};
+
 struct KwinSource {
 	explicit KwinSource(obs_source_t *src) : source(src), callback_target(std::make_shared<CallbackTarget>())
 	{
@@ -194,8 +219,12 @@ struct KwinSource {
 	/// Serializes spawn/destroy so worker joins never race each other.
 	std::mutex lifecycle_mutex;
 	CaptureSettings settings;
+	std::string output_selector; ///< Saved UI choice; may be a Priority N alias.
 	bool use_helper = false;                ///< Run the capture inside a helper process.
 	bool properties_capture_window = false; ///< Draft mode while the properties dialog is open.
+	std::string properties_output_selector;
+	std::string properties_region_output;
+	RegionSettings properties_region;
 	bool active = false;                    ///< Between activate()/deactivate().
 	uint64_t generation = 0;                ///< Invalidates superseded start attempts.
 	std::unique_ptr<CaptureSession> session;
@@ -225,6 +254,110 @@ struct KwinSource {
 	bool logged_first_render = false;
 	uint32_t dmabuf_failures = 0;
 };
+
+std::string region_setting_key(const std::string &output_name, const char *field)
+{
+	static constexpr char hex[] = "0123456789abcdef";
+	std::string key = "region_";
+	if (output_name.empty()) {
+		key += "default";
+	} else {
+		key.reserve(key.size() + output_name.size() * 2 + std::strlen(field) + 1);
+		for (unsigned char byte : output_name) {
+			key += hex[byte >> 4];
+			key += hex[byte & 0x0f];
+		}
+	}
+	key += '_';
+	key += field;
+	return key;
+}
+
+int32_t int32_setting(obs_data_t *settings, const std::string &key)
+{
+	const long long value = obs_data_get_int(settings, key.c_str());
+	return static_cast<int32_t>(std::clamp<long long>(value, 0, std::numeric_limits<int32_t>::max()));
+}
+
+uint32_t uint32_setting(obs_data_t *settings, const std::string &key)
+{
+	const long long value = obs_data_get_int(settings, key.c_str());
+	return static_cast<uint32_t>(std::clamp<long long>(value, 0, std::numeric_limits<uint32_t>::max()));
+}
+
+RegionSettings read_region_settings(obs_data_t *settings, const std::string &output_name,
+				    obskwin::ui::LogicalScreenSize fallback_size = {})
+{
+	const std::string enabled_key = region_setting_key(output_name, "enabled");
+	const std::string x_key = region_setting_key(output_name, "x");
+	const std::string y_key = region_setting_key(output_name, "y");
+	const std::string width_key = region_setting_key(output_name, "width");
+	const std::string height_key = region_setting_key(output_name, "height");
+	RegionSettings result;
+	result.enabled = obs_data_get_bool(settings, enabled_key.c_str());
+	result.region.x = int32_setting(settings, x_key);
+	result.region.y = int32_setting(settings, y_key);
+	result.region.width = uint32_setting(settings, width_key);
+	result.region.height = uint32_setting(settings, height_key);
+	if (!obs_data_has_user_value(settings, width_key.c_str()) && fallback_size.width > 0)
+		result.region.width = static_cast<uint32_t>(fallback_size.width);
+	if (!obs_data_has_user_value(settings, height_key.c_str()) && fallback_size.height > 0)
+		result.region.height = static_cast<uint32_t>(fallback_size.height);
+	return result;
+}
+
+void write_region_settings(obs_data_t *settings, const std::string &output_name, const RegionSettings &region)
+{
+	obs_data_set_bool(settings, region_setting_key(output_name, "enabled").c_str(), region.enabled);
+	obs_data_set_int(settings, region_setting_key(output_name, "x").c_str(), region.region.x);
+	obs_data_set_int(settings, region_setting_key(output_name, "y").c_str(), region.region.y);
+	obs_data_set_int(settings, region_setting_key(output_name, "width").c_str(), region.region.width);
+	obs_data_set_int(settings, region_setting_key(output_name, "height").c_str(), region.region.height);
+}
+
+std::optional<obskwin::ui::LogicalScreenSize> logical_size_for_output(const std::vector<OutputInfo> &outputs,
+								       const std::string &output_name)
+{
+	if (auto screen_size = obskwin::ui::logical_screen_size(output_name))
+		return screen_size;
+	for (const OutputInfo &output : outputs) {
+		if (output.name == output_name && output.logical_width > 0 && output.logical_height > 0) {
+			return obskwin::ui::LogicalScreenSize{
+				.width = output.logical_width,
+				.height = output.logical_height,
+			};
+		}
+	}
+	return std::nullopt;
+}
+
+RegionSettings constrain_region_to_output(RegionSettings region,
+					  const std::optional<obskwin::ui::LogicalScreenSize> &size)
+{
+	if (!size || size->width <= 0 || size->height <= 0)
+		return region;
+
+	const uint32_t screen_width = static_cast<uint32_t>(size->width);
+	const uint32_t screen_height = static_cast<uint32_t>(size->height);
+	region.region.x = std::clamp(region.region.x, 0, static_cast<int32_t>(screen_width - 1));
+	region.region.y = std::clamp(region.region.y, 0, static_cast<int32_t>(screen_height - 1));
+	const uint32_t remaining_width = screen_width - static_cast<uint32_t>(region.region.x);
+	const uint32_t remaining_height = screen_height - static_cast<uint32_t>(region.region.y);
+	if (region.enabled) {
+		if (region.region.width == 0)
+			region.region.width = 1;
+		if (region.region.height == 0)
+			region.region.height = 1;
+	}
+	region.region.width = std::min(region.region.width, remaining_width);
+	region.region.height = std::min(region.region.height, remaining_height);
+	return region;
+}
+
+std::optional<std::string> resolve_output_name(const std::vector<OutputInfo> &outputs, std::string_view selector)
+{
+	return obskwin::output_name_for_selector(outputs, selector);
+}
 
 /// Record a window-capture availability transition; caller holds self->lock.
 void set_window_capture_available(KwinSource *self, bool available)
@@ -673,8 +806,22 @@ void apply_settings(KwinSource *self, obs_data_t *settings)
 {
 	self->settings.capture_window = obs_data_get_bool(settings, "capture_window");
 	self->properties_capture_window = self->settings.capture_window;
-	const char *output_name = obs_data_get_string(settings, "output");
-	self->settings.output_name = output_name ? output_name : "";
+	const char *output_selector = obs_data_get_string(settings, "output");
+	self->output_selector = output_selector ? output_selector : "";
+	self->properties_output_selector = self->output_selector;
+	const std::vector<OutputInfo> outputs = CaptureSession::enumerate_outputs();
+	const auto resolved_output = resolve_output_name(outputs, self->output_selector);
+	self->settings.output_name = resolved_output.value_or(self->output_selector);
+	self->properties_region_output = self->settings.output_name;
+	const auto output_size = logical_size_for_output(outputs, self->settings.output_name);
+	RegionSettings region =
+		read_region_settings(settings, self->settings.output_name, output_size.value_or(
+									       obskwin::ui::LogicalScreenSize{}));
+	region = constrain_region_to_output(region, output_size);
+	self->settings.capture_region = !self->settings.capture_window && region.enabled &&
+				       region.region.width > 0 && region.region.height > 0;
+	self->settings.region = region.region;
+	self->properties_region = region;
 	const char *window_target = obs_data_get_string(settings, "window_target");
 	const auto decoded_window = obskwin::decode_window_target(window_target ? window_target : "");
 	self->settings.window = decoded_window.value_or(WindowInfo{});
@@ -769,23 +916,274 @@ std::string format_window_label(const WindowInfo &window)
 	return label;
 }
 
+void remember_region_draft(KwinSource *self, obs_data_t *settings, const std::string &output_name)
+{
+	const auto size = obskwin::ui::logical_screen_size(output_name);
+	const RegionSettings region =
+		read_region_settings(settings, output_name, size.value_or(obskwin::ui::LogicalScreenSize{}));
+	std::scoped_lock lock(self->lock);
+	self->properties_region_output = output_name;
+	self->properties_region = region;
+}
+
+bool output_modified(void *data, obs_properties_t *, obs_property_t *, obs_data_t *settings)
+{
+	auto *self = static_cast<KwinSource *>(data);
+	if (!self)
+		return true;
+	const char *selected = obs_data_get_string(settings, "output");
+	const std::string selector = selected ? selected : "";
+	const auto outputs = CaptureSession::enumerate_outputs();
+	const auto resolved = resolve_output_name(outputs, selector);
+	const std::string output_name =
+		resolved ? *resolved : (obskwin::is_priority_output_selector(selector) ? std::string{} : selector);
+
+	if (!output_name.empty()) {
+		const auto size = logical_size_for_output(outputs, output_name);
+		RegionSettings defaults;
+		if (size) {
+			defaults.region.width = static_cast<uint32_t>(size->width);
+			defaults.region.height = static_cast<uint32_t>(size->height);
+		} else {
+			const auto info = std::find_if(outputs.begin(), outputs.end(), [&output_name](const OutputInfo &output) {
+				return output.name == output_name;
+			});
+			if (info != outputs.end()) {
+				defaults.region.width = static_cast<uint32_t>(std::max(0, info->logical_width));
+				defaults.region.height = static_cast<uint32_t>(std::max(0, info->logical_height));
+			}
+		}
+		for (const char *field : {"x", "y", "width", "height"}) {
+			const std::string key = region_setting_key(output_name, field);
+			if (!obs_data_has_user_value(settings, key.c_str())) {
+				const long long value = std::strcmp(field, "width") == 0
+							? defaults.region.width
+							: (std::strcmp(field, "height") == 0 ? defaults.region.height : 0);
+				obs_data_set_default_int(settings, key.c_str(), value);
+			}
+		}
+		const std::string enabled_key = region_setting_key(output_name, "enabled");
+		if (!obs_data_has_user_value(settings, enabled_key.c_str()))
+			obs_data_set_default_bool(settings, enabled_key.c_str(), false);
+	}
+
+	{
+		std::scoped_lock lock(self->lock);
+		self->properties_output_selector = selector;
+		self->properties_region_output = output_name;
+	}
+	remember_region_draft(self, settings, output_name);
+	return true;
+}
+
+bool region_values_modified(void *data, obs_properties_t *, obs_property_t *, obs_data_t *settings)
+{
+	auto *self = static_cast<KwinSource *>(data);
+	if (!self)
+		return false;
+	std::string output_name;
+	{
+		std::scoped_lock lock(self->lock);
+		output_name = self->properties_region_output;
+	}
+	const auto size = logical_size_for_output(CaptureSession::enumerate_outputs(), output_name);
+	RegionSettings region = read_region_settings(
+		settings, output_name, size.value_or(obskwin::ui::LogicalScreenSize{}));
+	region = constrain_region_to_output(region, size);
+	write_region_settings(settings, output_name, region);
+	remember_region_draft(self, settings, output_name);
+	return false;
+}
+
+bool region_enabled_modified(void *data, obs_properties_t *props, obs_property_t *, obs_data_t *settings)
+{
+	auto *self = static_cast<KwinSource *>(data);
+	if (!self)
+		return true;
+	std::string output_name;
+	{
+		std::scoped_lock lock(self->lock);
+		output_name = self->properties_region_output;
+	}
+	if (obs_data_get_bool(settings, region_setting_key(output_name, "enabled").c_str())) {
+		const auto size = logical_size_for_output(CaptureSession::enumerate_outputs(), output_name);
+		RegionSettings region =
+			read_region_settings(settings, output_name, size.value_or(obskwin::ui::LogicalScreenSize{}));
+		if (size) {
+			if (region.region.width == 0)
+				region.region.width = static_cast<uint32_t>(size->width);
+			if (region.region.height == 0)
+				region.region.height = static_cast<uint32_t>(size->height);
+		}
+		region = constrain_region_to_output(region, size);
+		write_region_settings(settings, output_name, region);
+	}
+	remember_region_draft(self, settings, output_name);
+
+	const bool show_region_controls =
+		!obs_data_get_bool(settings, "capture_window") &&
+		obs_data_get_bool(settings, region_setting_key(output_name, "enabled").c_str());
+	obs_property_set_visible(obs_properties_get(props, "select_region"), show_region_controls);
+	obs_property_set_visible(obs_properties_get(props, "reset_region"), show_region_controls);
+	for (const char *field : {"x", "y", "width", "height"}) {
+		const std::string key = region_setting_key(output_name, field);
+		obs_property_set_visible(obs_properties_get(props, key.c_str()), show_region_controls);
+	}
+	return true;
+}
+
+bool persist_region_settings(KwinSource *self, const std::string &selector, const std::string &output_name,
+			    const RegionSettings &region)
+{
+	obs_data_t *settings = obs_source_get_settings(self->source);
+	if (!settings)
+		return false;
+	obs_data_set_string(settings, "output", selector.c_str());
+	write_region_settings(settings, output_name, region);
+	obs_source_update(self->source, settings);
+	obs_data_release(settings);
+	return true;
+}
+
+obskwin::KwinPermission::Status ensure_screenshot_permission()
+{
+	auto permission = std::async(std::launch::async, [] { return obskwin::KwinPermission::ensure_screenshot(); });
+	QProgressDialog progress(QString::fromUtf8(obs_module_text("Region.PermissionPreparing")), QString(), 0, 0);
+	progress.setWindowModality(Qt::ApplicationModal);
+	progress.setCancelButton(nullptr);
+	progress.setMinimumDuration(0);
+	progress.show();
+
+	QEventLoop loop;
+	QTimer poll;
+	QObject::connect(&poll, &QTimer::timeout, &loop, [&] {
+		if (permission.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready)
+			loop.quit();
+	});
+	poll.start(50);
+	loop.exec();
+	poll.stop();
+	progress.close();
+	return permission.get();
+}
+
+bool select_region_clicked(obs_properties_t *, obs_property_t *, void *data)
+{
+	auto *self = static_cast<KwinSource *>(data);
+	if (!self)
+		return false;
+	std::string output_name;
+	std::string selector;
+	{
+		std::scoped_lock lock(self->lock);
+		output_name = self->properties_region_output;
+		selector = self->properties_output_selector;
+	}
+	if (output_name.empty()) {
+		QMessageBox::warning(nullptr, QString::fromUtf8(obs_module_text("Region.Select")),
+				     QString::fromUtf8(obs_module_text("Region.NoMonitor")));
+		return false;
+	}
+
+	if (ensure_screenshot_permission() == obskwin::KwinPermission::Status::Failed) {
+		QMessageBox::warning(nullptr, QString::fromUtf8(obs_module_text("Region.Select")),
+				     QString::fromUtf8(obs_module_text("Region.PermissionFailed")));
+		return false;
+	}
+
+	std::string error;
+	auto region = obskwin::ui::select_region(output_name, &error);
+	if (!region) {
+		if (!error.empty())
+			QMessageBox::warning(nullptr, QString::fromUtf8(obs_module_text("Region.Select")),
+					     QString::fromStdString(error));
+		return false; // Escape/cancel leaves the current region untouched.
+	}
+
+	RegionSettings value{.enabled = true, .region = *region};
+	{
+		std::scoped_lock lock(self->lock);
+		self->properties_region = value;
+	}
+	return persist_region_settings(self, selector, output_name, value);
+}
+
+bool reset_region_clicked(obs_properties_t *, obs_property_t *, void *data)
+{
+	auto *self = static_cast<KwinSource *>(data);
+	if (!self)
+		return false;
+	std::string output_name;
+	std::string selector;
+	{
+		std::scoped_lock lock(self->lock);
+		output_name = self->properties_region_output;
+		selector = self->properties_output_selector;
+	}
+	const auto outputs = CaptureSession::enumerate_outputs();
+	const auto size = logical_size_for_output(outputs, output_name);
+	if (!size || size->width <= 0 || size->height <= 0) {
+		QMessageBox::warning(nullptr, QString::fromUtf8(obs_module_text("Region.Reset")),
+				     QString::fromUtf8(obs_module_text("Region.NoMonitor")));
+		return false;
+	}
+
+	RegionSettings value{
+		.enabled = false,
+		.region = {
+			.x = 0,
+			.y = 0,
+			.width = static_cast<uint32_t>(size->width),
+			.height = static_cast<uint32_t>(size->height),
+		},
+	};
+	{
+		std::scoped_lock lock(self->lock);
+		self->properties_region = value;
+	}
+	return persist_region_settings(self, selector, output_name, value);
+}
+
 bool capture_window_modified(void *data, obs_properties_t *props, obs_property_t *, obs_data_t *settings)
 {
 	const bool capture_window = obs_data_get_bool(settings, "capture_window");
+	std::string region_output;
 	if (data) {
 		auto *self = static_cast<KwinSource *>(data);
-		std::scoped_lock lock(self->lock);
-		self->properties_capture_window = capture_window;
+		{
+			std::scoped_lock lock(self->lock);
+			self->properties_capture_window = capture_window;
+			region_output = self->properties_region_output;
+		}
 	}
 	obs_property_t *output_status = obs_properties_get(props, "output_status");
 	obs_property_t *window_status = obs_properties_get(props, "window_status");
 	const char *output_status_text = output_status ? obs_property_description(output_status) : nullptr;
 	const char *window_status_text = window_status ? obs_property_description(window_status) : nullptr;
+	const bool region_enabled =
+		obs_data_get_bool(settings, region_setting_key(region_output, "enabled").c_str());
+	const bool show_region_controls = !capture_window && region_enabled;
 	obs_property_set_visible(obs_properties_get(props, "output"), !capture_window);
 	obs_property_set_visible(output_status, !capture_window && output_status_text && *output_status_text);
 	obs_property_set_visible(obs_properties_get(props, "window_target"), capture_window);
 	obs_property_set_visible(window_status, capture_window && window_status_text && *window_status_text);
 	obs_property_set_visible(obs_properties_get(props, "use_helper"), !capture_window);
+	obs_property_set_visible(obs_properties_get(props, "select_region"), show_region_controls);
+	obs_property_set_visible(obs_properties_get(props, "reset_region"), show_region_controls);
+	obs_property_set_visible(obs_properties_get(props, region_setting_key(region_output, "enabled").c_str()),
+				 !capture_window);
+	if (data) {
+		auto *self = static_cast<KwinSource *>(data);
+		std::string output_name;
+		{
+			std::scoped_lock lock(self->lock);
+			output_name = self->properties_region_output;
+		}
+		for (const char *field : {"x", "y", "width", "height"}) {
+			const std::string key = region_setting_key(output_name, field);
+			obs_property_set_visible(obs_properties_get(props, key.c_str()), show_region_controls);
+		}
+	}
 	// OBS rebuilds the property widgets when this returns true. The draft
 	// mode above lets get_properties() preserve the user's unsaved toggle.
 	return true;
@@ -805,7 +1203,9 @@ obs_properties_t *get_properties(void *data)
 
 	bool capture_window = false;
 	bool window_capture_live = false;
-	std::string selected_output;
+	std::string selected_output_selector;
+	std::string selected_region_output;
+	RegionSettings selected_region;
 	WindowInfo selected_window;
 	if (data) {
 		auto *self = static_cast<KwinSource *>(data);
@@ -813,7 +1213,9 @@ obs_properties_t *get_properties(void *data)
 		capture_window = self->properties_capture_window;
 		window_capture_live = self->settings.capture_window && self->window_capture_state_known &&
 				      self->window_capture_available;
-		selected_output = self->settings.output_name;
+		selected_output_selector = self->properties_output_selector;
+		selected_region_output = self->properties_region_output;
+		selected_region = self->properties_region;
 		selected_window = self->settings.window;
 	}
 
@@ -825,15 +1227,37 @@ obs_properties_t *get_properties(void *data)
 	obs_property_t *outputs = obs_properties_add_list(props, "output", obs_module_text("Display"),
 							  OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
 	obs_property_set_long_description(outputs, obs_module_text("Display.Tooltip"));
-
-	obs_property_list_add_string(outputs, obs_module_text("Display.Default"), "");
 	const std::vector<OutputInfo> found = CaptureSession::enumerate_outputs();
-	const bool output_present = std::any_of(found.begin(), found.end(), [&selected_output](const OutputInfo &info) {
-		return info.name == selected_output;
-	});
-	if (!selected_output.empty() && !output_present) {
-		const std::string label = selected_output + " (" + obs_module_text("Display.Unplugged") + ")";
-		obs_property_list_add_string(outputs, label.c_str(), selected_output.c_str());
+	for (size_t i = 0; i < std::max<size_t>(1, found.size()); ++i) {
+		char label[128] = {};
+		std::snprintf(label, sizeof(label), obs_module_text("Display.Priority"), static_cast<int>(i + 1));
+		const std::string selector = i == 0 ? "" : std::string(obskwin::kPriorityOutputPrefix) +
+								      std::to_string(i + 1);
+		obs_property_list_add_string(outputs, label, selector.c_str());
+	}
+	if (obskwin::is_priority_output_selector(selected_output_selector)) {
+		const std::string priority = selected_output_selector.substr(obskwin::kPriorityOutputPrefix.size());
+		const auto mapped = resolve_output_name(found, selected_output_selector);
+		if (!mapped) {
+			std::string label = obs_module_text("Display.PriorityUnavailable");
+			const size_t marker = label.find("%s");
+			if (marker != std::string::npos)
+				label.replace(marker, 2, priority);
+			obs_property_list_add_string(outputs, label.c_str(), selected_output_selector.c_str());
+		}
+	}
+	const auto selected_monitor_value = resolve_output_name(found, selected_output_selector);
+	const std::string selected_monitor =
+		selected_monitor_value.value_or(obskwin::is_priority_output_selector(selected_output_selector)
+							? std::string{}
+							: selected_output_selector);
+	const bool output_present =
+		std::any_of(found.begin(), found.end(), [&selected_monitor](const OutputInfo &info) {
+			return info.name == selected_monitor;
+		});
+	if (!selected_monitor.empty() && !output_present) {
+		const std::string label = selected_monitor + " (" + obs_module_text("Display.Unplugged") + ")";
+		obs_property_list_add_string(outputs, label.c_str(), selected_monitor.c_str());
 	}
 	for (const OutputInfo &info : found) {
 		std::string label = info.name;
@@ -841,6 +1265,26 @@ obs_properties_t *get_properties(void *data)
 			label += " (" + info.description + ")";
 		label += "  " + std::to_string(info.width) + "x" + std::to_string(info.height);
 		obs_property_list_add_string(outputs, label.c_str(), info.name.c_str());
+	}
+	obs_property_set_modified_callback2(outputs, output_modified, data);
+
+	const auto region_size = logical_size_for_output(found, selected_monitor);
+	RegionSettings current_region;
+	if (data && selected_region_output == selected_monitor) {
+		current_region = selected_region;
+	} else if (data) {
+		auto *current_settings = obs_source_get_settings(static_cast<KwinSource *>(data)->source);
+		if (current_settings) {
+			current_region = read_region_settings(current_settings, selected_monitor,
+							      region_size.value_or(obskwin::ui::LogicalScreenSize{}));
+			obs_data_release(current_settings);
+		}
+	}
+	if (data) {
+		auto *self = static_cast<KwinSource *>(data);
+		std::scoped_lock lock(self->lock);
+		self->properties_region_output = selected_monitor;
+		self->properties_region = current_region;
 	}
 
 	obs_property_t *output_status = add_info_status(
@@ -916,6 +1360,46 @@ obs_properties_t *get_properties(void *data)
 
 	obs_properties_add_text(props, "description", obs_module_text("Description"), OBS_TEXT_INFO);
 
+	const std::string region_enabled_key = region_setting_key(selected_monitor, "enabled");
+	obs_property_t *capture_region =
+		obs_properties_add_bool(props, region_enabled_key.c_str(), obs_module_text("Region.Enabled"));
+	obs_property_set_long_description(capture_region, obs_module_text("Region.Enabled.Tooltip"));
+	obs_property_set_modified_callback2(capture_region, region_enabled_modified, data);
+
+	obs_properties_add_button2(props, "select_region", obs_module_text("Region.Select"),
+				   select_region_clicked, data);
+	obs_properties_add_button2(props, "reset_region", obs_module_text("Region.Reset"),
+				   reset_region_clicked, data);
+
+	const int region_width = region_size ? region_size->width : 32768;
+	const int region_height = region_size ? region_size->height : 32768;
+	const std::array<std::tuple<const char *, const char *, int>, 4> region_fields = {{
+		{"x", "Region.X", std::max(0, region_width - 1)},
+		{"y", "Region.Y", std::max(0, region_height - 1)},
+		{"width", "Region.Width", region_width},
+		{"height", "Region.Height", region_height},
+	}};
+	for (const auto &[field, label, maximum] : region_fields) {
+		const std::string key = region_setting_key(selected_monitor, field);
+		const int minimum = std::strcmp(field, "x") == 0 || std::strcmp(field, "y") == 0 ? 0 : 1;
+		obs_property_t *coordinate =
+			obs_properties_add_int(props, key.c_str(), obs_module_text(label), minimum,
+					       std::max(minimum, maximum), 1);
+		obs_property_set_long_description(coordinate, obs_module_text("Region.Tooltip"));
+		obs_property_set_modified_callback2(coordinate, region_values_modified, data);
+	}
+
+	const bool show_region_controls = !capture_window && current_region.enabled;
+	obs_property_set_visible(capture_region, !capture_window);
+	obs_property_set_visible(obs_properties_get(props, "select_region"), show_region_controls);
+	obs_property_set_visible(obs_properties_get(props, "reset_region"), show_region_controls);
+	for (const auto &[field, label, maximum] : region_fields) {
+		(void)label;
+		(void)maximum;
+		const std::string key = region_setting_key(selected_monitor, field);
+		obs_property_set_visible(obs_properties_get(props, key.c_str()), show_region_controls);
+	}
+
 	return props;
 }
 
@@ -926,6 +1410,17 @@ void get_defaults(obs_data_t *settings)
 	obs_data_set_default_string(settings, "window_target", "");
 	obs_data_set_default_bool(settings, "capture_cursor", true);
 	obs_data_set_default_bool(settings, "use_helper", false);
+
+	for (const OutputInfo &output : CaptureSession::enumerate_outputs()) {
+		const auto size = logical_size_for_output({output}, output.name);
+		const int width = size ? size->width : std::max(0, output.logical_width);
+		const int height = size ? size->height : std::max(0, output.logical_height);
+		obs_data_set_default_bool(settings, region_setting_key(output.name, "enabled").c_str(), false);
+		obs_data_set_default_int(settings, region_setting_key(output.name, "x").c_str(), 0);
+		obs_data_set_default_int(settings, region_setting_key(output.name, "y").c_str(), 0);
+		obs_data_set_default_int(settings, region_setting_key(output.name, "width").c_str(), width);
+		obs_data_set_default_int(settings, region_setting_key(output.name, "height").c_str(), height);
+	}
 }
 
 void video_render(void *data, gs_effect_t *)
