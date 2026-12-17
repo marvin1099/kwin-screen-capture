@@ -10,7 +10,7 @@ cmake_minimum_required(VERSION 3.28)
 
 project(
   obs-kwin-capture
-  VERSION 0.2.0
+  VERSION 0.3.0
   DESCRIPTION "Direct KWin screen capture source for OBS Studio on Wayland"
   LANGUAGES C CXX)
 
@@ -63,7 +63,7 @@ find_path(
 
 pkg_check_modules(PIPEWIRE REQUIRED IMPORTED_TARGET libpipewire-0.3>=0.3.49)
 pkg_check_modules(WAYLAND_CLIENT REQUIRED IMPORTED_TARGET wayland-client>=1.20)
-find_package(Qt6 REQUIRED COMPONENTS DBus Widgets)
+find_package(Qt6 6.9 REQUIRED COMPONENTS DBus Widgets)
 
 find_program(WAYLAND_SCANNER_EXE NAMES wayland-scanner REQUIRED)
 message(STATUS "wayland-scanner: ${WAYLAND_SCANNER_EXE}")
@@ -194,6 +194,15 @@ if(BUILD_TESTING)
     obskwin-ipc-boundaries-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
                                         "${CMAKE_CURRENT_SOURCE_DIR}/src/engine")
   add_test(NAME ipc-boundaries COMMAND obskwin-ipc-boundaries-test)
+
+  add_executable(obskwin-permission-test
+                 tests/permission-test.cpp
+                 src/engine/kwin/permission.cpp)
+  target_include_directories(
+    obskwin-permission-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
+                                    "${CMAKE_CURRENT_SOURCE_DIR}/src/engine")
+  target_compile_definitions(obskwin-permission-test PRIVATE PLUGIN_FQDN="${PROJECT_FQDN}")
+  add_test(NAME kwin-permission COMMAND obskwin-permission-test)
 endif()
 
 # ---------------------------------------------------------------------------

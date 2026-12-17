@@ -3,6 +3,7 @@
 #include <cstring>
 #include <iostream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "engine/ipc/start-payload.hpp"
@@ -202,12 +203,55 @@ bool test_output_selection()
 	const auto priority_one = output_name_for_selector({outputs[2], outputs[0], outputs[1]}, "");
 	const auto priority_two =
 		output_name_for_selector({outputs[2], outputs[0], outputs[1]}, "priority:2");
+	const auto priority_two_unavailable =
+		output_name_for_attempt({outputs[2]}, "priority:2");
+	const auto priority_two_after_hotplug =
+		output_name_for_attempt({outputs[2], outputs[0]}, "priority:2");
 	const auto unknown_priority =
 		output_name_for_selector({outputs[2], outputs[0], outputs[1]}, "priority:4");
 	const auto workspace_region = translate_region_to_workspace(
 		outputs[2], CaptureRegion{.x = 25, .y = 40, .width = 320, .height = 200});
 	const auto invalid_region =
 		translate_region_to_workspace(outputs[2], CaptureRegion{.x = -1, .y = 0, .width = 10, .height = 10});
+	const auto screenshot_output = output_name_for_selector({outputs[2], outputs[0], outputs[1]}, "priority:2");
+
+	OutputInfo scaled_rotated{
+		.name = "DP-2",
+		.description = "",
+		.x = -720,
+		.y = 0,
+		.width = 2560,
+		.height = 1440,
+		.scale = 2,
+		.transform = 1,
+	};
+	update_logical_output_size(scaled_rotated);
+	const auto rotated_region = translate_region_to_workspace(
+		scaled_rotated, CaptureRegion{.x = 20, .y = 30, .width = 300, .height = 400});
+	OutputInfo dp1 = outputs[0];
+	dp1.logical_width = 1920;
+	dp1.logical_height = 1080;
+	const auto priority_region =
+		region_for_output_attempt({outputs[2], dp1}, "DP-1",
+					  std::unordered_map<std::string, CaptureRegion>{
+						  {"eDP-1", {.x = 10, .y = 10, .width = 100, .height = 100}},
+						  {"DP-1", {.x = 1800, .y = 900, .width = 400, .height = 300}},
+					  });
+	const auto clipped_rotated_region =
+		region_for_output_attempt({scaled_rotated}, "DP-2",
+					  std::unordered_map<std::string, CaptureRegion>{
+						  {"DP-2", {.x = 600, .y = 1000, .width = 300, .height = 500}},
+					  });
+	const auto expanded_output_region =
+		region_for_output_attempt({dp1}, "DP-1",
+					  std::unordered_map<std::string, CaptureRegion>{
+						  {"DP-1", {.x = 100, .y = 100, .width = 1500, .height = 800}},
+					  });
+	const auto dynamic_full_region =
+		region_for_output_attempt({dp1}, "DP-1",
+					  std::unordered_map<std::string, CaptureRegion>{
+						  {"DP-1", {.x = 100, .y = 100, .width = 0, .height = 0}},
+					  });
 
 	return check(selected_configured == 1, "configured output is selected exactly") &&
 	       check(selected_default == 2, "default output follows compositor arrangement") &&
@@ -216,10 +260,35 @@ bool test_output_selection()
 	       check(!none.has_value(), "empty output list has no selection") &&
 	       check(priority_one == "eDP-1", "Priority 1 follows KDE's ordered output list") &&
 	       check(priority_two == "DP-1", "Priority N follows KDE's ordered output list") &&
+	       check(priority_two_unavailable == "priority:2",
+		     "an unavailable Priority N remains unresolved and fails closed for this attempt") &&
+	       check(priority_two_after_hotplug == "DP-1",
+		     "a fresh attempt resolves Priority N after the output appears") &&
+	       check(screenshot_output == std::optional<std::string>("DP-1"),
+		     "ScreenShot2 target resolves a Priority N selector to the physical output name") &&
 	       check(!unknown_priority, "an unavailable priority alias does not select another display") &&
 	       check(workspace_region && workspace_region->x == -1895 && workspace_region->y == 40 &&
 			     workspace_region->width == 320 && workspace_region->height == 200,
 		     "output-relative regions translate to logical workspace coordinates") &&
+	       check(scaled_rotated.logical_width == 720 && scaled_rotated.logical_height == 1280,
+		     "rotated output dimensions account for both transform and integer scale") &&
+	       check(rotated_region && rotated_region->x == -700 && rotated_region->y == 30 &&
+			     rotated_region->width == 300 && rotated_region->height == 400,
+		     "scaled and rotated output regions remain logical and output-relative") &&
+	       check(priority_region && priority_region->x == 1800 && priority_region->y == 900 &&
+			     priority_region->width == 120 && priority_region->height == 180,
+		     "Priority N retry binds the crop saved for the newly resolved physical output") &&
+	       check(clipped_rotated_region && clipped_rotated_region->x == 600 && clipped_rotated_region->y == 1000 &&
+			     clipped_rotated_region->width == 120 && clipped_rotated_region->height == 280,
+		     "a saved crop is clipped to the resolved output's current logical bounds") &&
+	       check(expanded_output_region && expanded_output_region->width == 1500 &&
+			     expanded_output_region->height == 800,
+		     "a crop is not prematurely clipped to stale output dimensions") &&
+	       check(dynamic_full_region && dynamic_full_region->width == 1820 && dynamic_full_region->height == 980,
+		     "unset crop dimensions expand to the resolved output's current bounds") &&
+	       check(region_stream_scale(4, scaled_rotated.scale) == 2.0 &&
+			     region_stream_scale(5, scaled_rotated.scale) == 0.0,
+		     "region streams pass scale before v5 and defer to KWin from v5") &&
 	       check(!invalid_region, "negative output-relative region coordinates are rejected");
 }
 

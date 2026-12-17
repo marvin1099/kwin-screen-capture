@@ -86,7 +86,7 @@ The archive contains the plugin and its helper binary; no build step needed.
 - OBS Studio 28+ (libobs), tested against 32.x
 - PipeWire 0.3.49+
 - wayland-client 1.20+
-- Qt 6 Widgets and D-Bus (region selector)
+- Qt 6.9+ Widgets and D-Bus (region selector)
 - KWin's Plasma window-management protocol v17+ for window capture
 - A working Wayland session; capture uses KWin's private protocol directly,
   not xdg-desktop-portal
@@ -117,11 +117,17 @@ addition to the screencast protocol. On first use, the plugin creates or updates
 user-level copies of desktop entries matching OBS, preserving their other
 contents while adding the two required interface declarations. This lets KWin's
 first-match permission lookup see the grant without changing system-wide files.
+Generated shadows are marked and refreshed from their system desktop entry on
+later use; stale managed shadows are removed when that system entry disappears
+or no longer launches OBS. Unmarked per-user entries are treated as user-owned.
+If an unmarked shadow from an older preview build is stale, remove only its
+corresponding `.desktop` copy under `$XDG_DATA_HOME/applications/` (or
+`~/.local/share/applications/` when unset).
 
 ## Building (Arch)
 
 ```sh
-sudo pacman -S --needed base-devel cmake ninja pkgconf obs-studio pipewire wayland qt6-base
+sudo pacman -S --needed base-devel cmake ninja pkgconf obs-studio pipewire wayland qt6-base simde
 cmake --preset linux-default
 cmake --build cmake-build-linux
 ```

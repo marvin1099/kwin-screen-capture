@@ -220,6 +220,7 @@ struct KwinSource {
 	std::mutex lifecycle_mutex;
 	CaptureSettings settings;
 	std::string output_selector; ///< Saved UI choice; may be a Priority N alias.
+	std::unordered_map<std::string, CaptureRegion> enabled_regions_by_output;
 	bool use_helper = false;                ///< Run the capture inside a helper process.
 	bool properties_capture_window = false; ///< Draft mode while the properties dialog is open.
 	std::string properties_output_selector;
@@ -352,6 +353,81 @@ RegionSettings constrain_region_to_output(RegionSettings region,
 	region.region.width = std::min(region.region.width, remaining_width);
 	region.region.height = std::min(region.region.height, remaining_height);
 	return region;
+}
+
+std::optional<std::string> output_name_from_region_setting_key(std::string_view key)
+{
+	constexpr std::string_view prefix = "region_";
+	if (!key.starts_with(prefix))
+		return std::nullopt;
+	const std::string_view remainder = key.substr(prefix.size());
+	const size_t separator = remainder.rfind('_');
+	if (separator == std::string_view::npos)
+		return std::nullopt;
+
+	const std::string_view encoded_name = remainder.substr(0, separator);
+	const std::string_view field = remainder.substr(separator + 1);
+	static constexpr std::array<std::string_view, 5> fields = {"enabled", "x", "y", "width", "height"};
+	if (std::find(fields.begin(), fields.end(), field) == fields.end())
+		return std::nullopt;
+	if (encoded_name == "default")
+		return std::string{};
+	if (encoded_name.empty() || encoded_name.size() % 2 != 0)
+		return std::nullopt;
+
+	const auto hex_value = [](char value) -> int {
+		if (value >= '0' && value <= '9')
+			return value - '0';
+		if (value >= 'a' && value <= 'f')
+			return value - 'a' + 10;
+		if (value >= 'A' && value <= 'F')
+			return value - 'A' + 10;
+		return -1;
+	};
+	std::string output_name;
+	output_name.reserve(encoded_name.size() / 2);
+	for (size_t i = 0; i < encoded_name.size(); i += 2) {
+		const int high = hex_value(encoded_name[i]);
+		const int low = hex_value(encoded_name[i + 1]);
+		if (high < 0 || low < 0)
+			return std::nullopt;
+		output_name += static_cast<char>((high << 4) | low);
+	}
+	return output_name;
+}
+
+std::unordered_map<std::string, CaptureRegion> read_enabled_regions_by_output(obs_data_t *settings,
+									      const std::vector<OutputInfo> &outputs)
+{
+	std::unordered_map<std::string, CaptureRegion> result;
+	const auto add_if_enabled = [&result, settings](const std::string &output_name) {
+		// Keep the persisted crop unbounded here. Output geometry can change
+		// between settings updates and capture retries; the attempt binds and
+		// clips the crop against its fresh output snapshot.
+		RegionSettings region = read_region_settings(settings, output_name);
+		if (!obs_data_has_user_value(settings, region_setting_key(output_name, "width").c_str()))
+			region.region.width = 0;
+		if (!obs_data_has_user_value(settings, region_setting_key(output_name, "height").c_str()))
+			region.region.height = 0;
+		if (region.enabled)
+			result.insert_or_assign(output_name, region.region);
+	};
+
+	for (const OutputInfo &output : outputs)
+		add_if_enabled(output.name);
+
+	obs_data_item_t *item = obs_data_first(settings);
+	while (item) {
+		if (const char *name = obs_data_item_get_name(item)) {
+			if (auto output_name = output_name_from_region_setting_key(name);
+			    output_name && !result.contains(*output_name))
+				add_if_enabled(*output_name);
+		}
+		if (!obs_data_item_next(&item))
+			break;
+	}
+	obs_data_item_release(&item);
+	return result;
 }
 
 std::optional<std::string> resolve_output_name(const std::vector<OutputInfo> &outputs, std::string_view selector)
@@ -554,8 +630,22 @@ void deliver_frame(KwinSource *self, const VideoFrameView &view)
  * Blocking start attempt executed on the worker thread. Results are only
  * committed if our generation is still current afterwards.
  */
-void run_attempt(KwinSource *self, uint64_t generation, const CaptureSettings &attempt_settings, bool use_helper)
+void run_attempt(KwinSource *self, uint64_t generation, CaptureSettings attempt_settings,
+		 const std::string &output_selector,
+		 const std::unordered_map<std::string, CaptureRegion> &enabled_regions_by_output, bool use_helper)
 {
+	if (!attempt_settings.capture_window) {
+		const auto outputs = CaptureSession::enumerate_outputs();
+		attempt_settings.output_name = obskwin::output_name_for_attempt(outputs, output_selector);
+		if (const auto region = obskwin::region_for_output_attempt(outputs, attempt_settings.output_name,
+									   enabled_regions_by_output)) {
+			attempt_settings.capture_region = true;
+			attempt_settings.region = *region;
+		} else {
+			attempt_settings.capture_region = false;
+		}
+	}
+
 	auto session = std::make_unique<CaptureSession>();
 	auto helper = std::make_unique<HelperClient>();
 	std::string error;
@@ -650,6 +740,8 @@ void spawn_attempt(KwinSource *self)
 	uint64_t generation = 0;
 	CaptureSettings attempt_settings;
 	bool use_helper = false;
+	std::string output_selector;
+	std::unordered_map<std::string, CaptureRegion> enabled_regions_by_output;
 	{
 		std::scoped_lock lock(self->lock);
 		if (!self->active)
@@ -662,6 +754,8 @@ void spawn_attempt(KwinSource *self)
 		generation = self->generation;
 		attempt_settings = self->settings;
 		use_helper = self->use_helper;
+		output_selector = self->output_selector;
+		enabled_regions_by_output = self->enabled_regions_by_output;
 	}
 	{
 		std::scoped_lock target_lock(self->callback_target->mutex);
@@ -675,8 +769,9 @@ void spawn_attempt(KwinSource *self)
 		return; // Superseded meanwhile; nothing was started.
 
 	self->worker_done = false;
-	self->worker = std::thread([self, generation, attempt_settings, use_helper]() {
-		run_attempt(self, generation, attempt_settings, use_helper);
+	self->worker = std::thread([self, generation, attempt_settings, output_selector,
+				    enabled_regions_by_output = std::move(enabled_regions_by_output), use_helper]() {
+		run_attempt(self, generation, attempt_settings, output_selector, enabled_regions_by_output, use_helper);
 		std::scoped_lock lock(self->lock);
 		self->worker_done = true;
 	});
@@ -810,8 +905,7 @@ void apply_settings(KwinSource *self, obs_data_t *settings)
 	self->output_selector = output_selector ? output_selector : "";
 	self->properties_output_selector = self->output_selector;
 	const std::vector<OutputInfo> outputs = CaptureSession::enumerate_outputs();
-	const auto resolved_output = resolve_output_name(outputs, self->output_selector);
-	self->settings.output_name = resolved_output.value_or(self->output_selector);
+	self->settings.output_name = obskwin::output_name_for_attempt(outputs, self->output_selector);
 	self->properties_region_output = self->settings.output_name;
 	const auto output_size = logical_size_for_output(outputs, self->settings.output_name);
 	RegionSettings region =
@@ -821,6 +915,7 @@ void apply_settings(KwinSource *self, obs_data_t *settings)
 	self->settings.capture_region = !self->settings.capture_window && region.enabled &&
 				       region.region.width > 0 && region.region.height > 0;
 	self->settings.region = region.region;
+	self->enabled_regions_by_output = read_enabled_regions_by_output(settings, outputs);
 	self->properties_region = region;
 	const char *window_target = obs_data_get_string(settings, "window_target");
 	const auto decoded_window = obskwin::decode_window_target(window_target ? window_target : "");

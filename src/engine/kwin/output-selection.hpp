@@ -10,12 +10,15 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <charconv>
+#include <cstdint>
 #include <optional>
 #include <limits>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "../types.hpp"
@@ -28,6 +31,29 @@ struct WorkspaceRegion {
 	uint32_t width = 0;
 	uint32_t height = 0;
 };
+
+/** Recompute logical output dimensions from its current mode, scale, and transform. */
+inline void update_logical_output_size(OutputInfo &output)
+{
+	if (output.width <= 0 || output.height <= 0)
+		return;
+
+	int32_t width = output.width;
+	int32_t height = output.height;
+	// wl_output_transform enum values 1, 3, 5, and 7 rotate the mode by 90°.
+	if (output.transform == 1 || output.transform == 3 || output.transform == 5 || output.transform == 7)
+		std::swap(width, height);
+
+	const int32_t scale = std::max<int32_t>(1, output.scale);
+	output.logical_width = static_cast<int32_t>((static_cast<int64_t>(width) + scale - 1) / scale);
+	output.logical_height = static_cast<int32_t>((static_cast<int64_t>(height) + scale - 1) / scale);
+}
+
+/** KWin v5+ infers the scale for region streams; older versions require it explicitly. */
+inline double region_stream_scale(uint32_t screencast_version, int32_t output_scale)
+{
+	return screencast_version >= 5 ? 0.0 : static_cast<double>(std::max<int32_t>(1, output_scale));
+}
 
 /** Translate an output-relative logical rectangle into workspace coordinates. */
 inline std::optional<WorkspaceRegion> translate_region_to_workspace(const OutputInfo &output,
@@ -78,6 +104,48 @@ inline std::optional<std::string> output_name_for_selector(const std::vector<Out
 			return output.name;
 	}
 	return std::string(selector); // Keep an unplugged named monitor selected.
+}
+
+/**
+ * Resolve the saved selector for one capture attempt. If a Priority N output
+ * is not present yet, retain the unresolved selector so the attempt fails
+ * closed and a later retry can resolve it against a fresh output list.
+ */
+inline std::string output_name_for_attempt(const std::vector<OutputInfo> &ordered_outputs, std::string_view selector)
+{
+	return output_name_for_selector(ordered_outputs, selector).value_or(std::string(selector));
+}
+
+/**
+ * Bind the saved crop for a physical output to this attempt and clip it to
+ * that output's current logical bounds. Missing/invalid crops mean full-output
+ * capture rather than reusing another monitor's rectangle.
+ */
+inline std::optional<CaptureRegion>
+region_for_output_attempt(const std::vector<OutputInfo> &outputs, std::string_view output_name,
+			  const std::unordered_map<std::string, CaptureRegion> &enabled_regions)
+{
+	const auto saved = enabled_regions.find(std::string(output_name));
+	if (saved == enabled_regions.end())
+		return std::nullopt;
+	const auto output = std::find_if(outputs.begin(), outputs.end(), [output_name](const OutputInfo &candidate) {
+		return candidate.name == output_name;
+	});
+	if (output == outputs.end() || output->logical_width <= 0 || output->logical_height <= 0)
+		return std::nullopt;
+
+	CaptureRegion region = saved->second;
+	const int32_t x = std::clamp(region.x, 0, output->logical_width - 1);
+	const int32_t y = std::clamp(region.y, 0, output->logical_height - 1);
+	const uint32_t remaining_width = static_cast<uint32_t>(output->logical_width - x);
+	const uint32_t remaining_height = static_cast<uint32_t>(output->logical_height - y);
+	region.x = x;
+	region.y = y;
+	region.width = std::min(region.width == 0 ? remaining_width : region.width, remaining_width);
+	region.height = std::min(region.height == 0 ? remaining_height : region.height, remaining_height);
+	if (region.width == 0 || region.height == 0)
+		return std::nullopt;
+	return region;
 }
 
 inline bool is_priority_output_selector(std::string_view selector)

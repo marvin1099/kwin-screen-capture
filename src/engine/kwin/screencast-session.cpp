@@ -225,26 +225,6 @@ struct KwinScreencast::Impl {
 	}
 };
 
-namespace {
-
-void update_logical_output_size(OutputInfo &info)
-{
-	if (info.width <= 0 || info.height <= 0)
-		return;
-
-	int32_t width = info.width;
-	int32_t height = info.height;
-	// wl_output_transform enum values 1, 3, 5, and 7 rotate the mode by 90°.
-	if (info.transform == 1 || info.transform == 3 || info.transform == 5 || info.transform == 7)
-		std::swap(width, height);
-
-	const int32_t scale = std::max<int32_t>(1, info.scale);
-	info.logical_width = (width + scale - 1) / scale;
-	info.logical_height = (height + scale - 1) / scale;
-}
-
-} // namespace
-
 void KwinScreencast::Impl::registry_global(void *data, struct wl_registry *reg, uint32_t name, const char *interface,
 					   uint32_t version)
 {
@@ -286,7 +266,6 @@ void KwinScreencast::Impl::output_geometry(void *data, struct wl_output *output,
 	(void)subpixel;
 	(void)make;
 	(void)model;
-	(void)transform;
 
 	auto *self = static_cast<Impl *>(data);
 	auto it = self->outputs.find(output);
@@ -745,8 +724,7 @@ std::optional<KwinScreencast::StreamRequest> KwinScreencast::start_stream(const 
 			log_error("[kwin-screencast] requested region is invalid or exceeds KWin's coordinate limits");
 			return std::nullopt;
 		}
-		const double requested_scale =
-			impl_->screencast_version >= 5 ? 0.0 : static_cast<double>(std::max<int32_t>(1, chosen_info->scale));
+		const double requested_scale = region_stream_scale(impl_->screencast_version, chosen_info->scale);
 		const wl_fixed_t scale = wl_fixed_from_double(requested_scale);
 		impl_->stream = zkde_screencast_unstable_v1_stream_region(
 			impl_->screencast_manager, workspace_region->x, workspace_region->y, workspace_region->width,
