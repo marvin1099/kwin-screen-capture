@@ -296,6 +296,24 @@ bool test_output_selection()
 			.logical_height = 1440,
 		}},
 		"DP-3", std::unordered_map<std::string, RegionSelection>{{"DP-3", rescalable}});
+	RegionSelection websocket_full = selection({.x = 0, .y = 0, .width = 1920, .height = 1080},
+						   1920, 1080, false, true);
+	websocket_full.precise_width = 1920ULL * kRegionCoordinatePrecision;
+	websocket_full.precise_height = 1080ULL * kRegionCoordinatePrecision;
+	websocket_full.region = {.x = 120, .y = 30, .width = 800, .height = 400};
+	const bool normalized_websocket_full = normalize_region_selection_settings(websocket_full, 1920, 1080);
+	const RegionSelection scaled_websocket_selection =
+		region_selection_at_resolution(websocket_full, 3840, 2160);
+	RegionSelection websocket_fractional =
+		selection({.x = 100, .y = 50, .width = 400, .height = 300}, 1920, 1080, true, true);
+	websocket_fractional.precise_x = 100ULL * kRegionCoordinatePrecision + 40000;
+	websocket_fractional.precise_y = 50ULL * kRegionCoordinatePrecision + 30000;
+	websocket_fractional.precise_width = 400ULL * kRegionCoordinatePrecision + 40000;
+	websocket_fractional.precise_height = 300ULL * kRegionCoordinatePrecision + 30000;
+	const bool unchanged_fractional_selection =
+		!normalize_region_selection_settings(websocket_fractional, 1920, 1080);
+	websocket_fractional.region.x = 250;
+	const bool normalized_websocket_edit = normalize_region_selection_settings(websocket_fractional, 1920, 1080);
 	RegionSelection tiny_rescalable = selection({.x = 0, .y = 0, .width = 2, .height = 2}, 7680, 4320, true, true);
 	tiny_rescalable.precise_width = 2 * kRegionCoordinatePrecision;
 	tiny_rescalable.precise_height = 2 * kRegionCoordinatePrecision;
@@ -371,6 +389,21 @@ bool test_output_selection()
 		     "fractional pixels restore the original selection after a resolution round trip") &&
 	       check(tiny_rescaled_region && tiny_rescaled_region->width == 1 && tiny_rescaled_region->height == 1,
 		     "positive rescaled crop extents that round below one pixel remain a one-pixel crop") &&
+	       check(normalized_websocket_full && websocket_full.user_changed &&
+			     websocket_full.precise_x == 120ULL * kRegionCoordinatePrecision &&
+			     websocket_full.precise_y == 30ULL * kRegionCoordinatePrecision &&
+			     websocket_full.logical_width == 1920 && websocket_full.logical_height == 1080 &&
+			     scaled_websocket_selection.region.x == 240 &&
+			     scaled_websocket_selection.region.y == 60 &&
+			     scaled_websocket_selection.region.width == 1600 &&
+			     scaled_websocket_selection.region.height == 800,
+		     "OBS WebSocket integer edits become a manual selection and rescale from the edited coordinates") &&
+	       check(unchanged_fractional_selection && normalized_websocket_edit &&
+			     websocket_fractional.precise_x == 250ULL * kRegionCoordinatePrecision &&
+			     websocket_fractional.precise_y == 50ULL * kRegionCoordinatePrecision + 30000 &&
+			     websocket_fractional.precise_width == 400ULL * kRegionCoordinatePrecision + 40000 &&
+			     websocket_fractional.precise_height == 300ULL * kRegionCoordinatePrecision + 30000,
+		     "OBS WebSocket edits replace only stale precision while preserving unchanged fractional fields") &&
 	       check(region_stream_scale(4, scaled_rotated.scale) == 2.0 &&
 			     region_stream_scale(5, scaled_rotated.scale) == 0.0,
 		     "region streams pass scale before v5 and defer to KWin from v5") &&

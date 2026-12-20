@@ -428,6 +428,22 @@ obskwin::RegionSelection to_region_selection(const RegionSettings &region)
 	};
 }
 
+RegionSettings from_region_selection(const obskwin::RegionSelection &selection, bool enabled)
+{
+	return RegionSettings{
+		.enabled = enabled,
+		.region = selection.region,
+		.precise_x = selection.precise_x,
+		.precise_y = selection.precise_y,
+		.precise_width = selection.precise_width,
+		.precise_height = selection.precise_height,
+		.logical_width = selection.logical_width,
+		.logical_height = selection.logical_height,
+		.user_changed = selection.user_changed,
+		.rescale_on_resolution_change = selection.rescale_on_resolution_change,
+	};
+}
+
 RegionSettings adjust_region_to_resolution(RegionSettings region,
 					   const std::optional<obskwin::ui::LogicalScreenSize> &size)
 {
@@ -1082,6 +1098,13 @@ void apply_settings(KwinSource *self, obs_data_t *settings)
 	const auto output_size = logical_size_for_output(outputs, self->settings.output_name);
 	RegionSettings region = read_region_settings(settings, self->settings.output_name,
 						     output_size.value_or(obskwin::ui::LogicalScreenSize{}));
+	obskwin::RegionSelection region_selection = to_region_selection(region);
+	const obskwin::ui::LogicalScreenSize logical_size =
+		output_size.value_or(obskwin::ui::LogicalScreenSize{});
+	if (obskwin::normalize_region_selection_settings(region_selection, logical_size.width, logical_size.height)) {
+		region = from_region_selection(region_selection, region.enabled);
+		write_region_settings(settings, self->settings.output_name, region);
+	}
 	const RegionSettings effective_region = adjust_region_to_resolution(region, output_size);
 	self->settings.capture_region = !self->settings.capture_window && region.enabled &&
 					effective_region.region.width > 0 && effective_region.region.height > 0;

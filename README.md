@@ -117,6 +117,60 @@ monitor without changing whether **Capture region** is enabled. Uncheck
 to KWin through `stream_region`; captured frames continue to use the existing
 PipeWire and DMA-BUF/shared-memory paths.
 
+## Automating with OBS WebSocket
+
+The source uses regular OBS input settings; it does not run its own WebSocket
+server. Enable OBS's built-in WebSocket server under **Tools → WebSocket Server
+Settings** and keep authentication enabled. Use OBS WebSocket 5's
+`GetInputSettings` and `SetInputSettings` requests; updates restart an active
+capture. Get `output` and `window_target` choices with
+`GetInputPropertiesListPropertyItems`: use `capture_window: false` with an
+`output` value for a monitor, or `capture_window: true` with a `window_target`
+value for a window. Other settings include `capture_cursor` and `use_helper`.
+
+Region settings are per physical monitor. Their keys follow
+`region_<lowercase-hex-connector>_<field>`; for `DP-1`, the prefix is
+`region_44502d31_`. Fields are `enabled`, `rescale`, `x`, `y`, `width`, and
+`height`; coordinates are logical pixels. With Node's
+[`obs-websocket-js`](https://github.com/obs-websocket-community-projects/obs-websocket-js):
+install with `npm install obs-websocket-js` and set `OBS_WEBSOCKET_PASSWORD` in
+the script environment:
+
+```js
+import OBSWebSocket from "obs-websocket-js";
+
+const obs = new OBSWebSocket();
+await obs.connect("ws://127.0.0.1:4455", process.env.OBS_WEBSOCKET_PASSWORD);
+const inputName = "KWin Screen Capture"; // Use the source's name in OBS.
+const outputItems = (await obs.call("GetInputPropertiesListPropertyItems", {
+  inputName,
+  propertyName: "output",
+})).propertyItems;
+const outputName = outputItems.find((item) => item.itemValue === "DP-1")?.itemValue;
+if (outputName === undefined) throw new Error("DP-1 is not available");
+const region = `region_${Buffer.from(outputName, "utf8").toString("hex")}_`;
+
+await obs.call("SetInputSettings", {
+  inputName,
+  overlay: true,
+  inputSettings: {
+    capture_window: false,
+    output: outputName,
+    [`${region}enabled`]: true,
+    [`${region}rescale`]: true,
+    [`${region}x`]: 100,
+    [`${region}y`]: 80,
+    [`${region}width`]: 900,
+    [`${region}height`]: 500,
+  },
+});
+await obs.disconnect();
+```
+
+`PressInputPropertiesButton` can invoke `reset_region` or `select_region`;
+the latter opens the local interactive picker and still needs a drag on the
+OBS desktop.
+
 The selector requires KWin's restricted ScreenShot2 D-Bus interface in
 addition to the screencast protocol. On first use, the plugin creates or updates
 user-level copies of desktop entries matching OBS, preserving their other

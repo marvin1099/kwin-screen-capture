@@ -158,6 +158,50 @@ inline uint32_t rounded_region_extent(uint64_t precise)
 }
 
 /**
+ * Reconcile public integer region settings with the fixed-point metadata used
+ * for resolution rescaling. OBS WebSocket SetInputSettings calls the source's
+ * update callback directly, bypassing the property callbacks that normally
+ * update this metadata.
+ *
+ * Returns true when metadata or the manual-selection state was repaired.
+ */
+inline bool normalize_region_selection_settings(RegionSelection &selection, int32_t logical_width,
+						int32_t logical_height)
+{
+	bool changed = false;
+	const auto normalize_coordinate = [&changed](uint64_t &precise, uint32_t visible, bool extent) {
+		const uint32_t rounded = extent ? rounded_region_extent(precise) : rounded_region_pixels(precise);
+		if (rounded != visible) {
+			precise = static_cast<uint64_t>(visible) * kRegionCoordinatePrecision;
+			changed = true;
+		}
+	};
+	normalize_coordinate(selection.precise_x,
+			     static_cast<uint32_t>(std::max<int32_t>(selection.region.x, 0)), false);
+	normalize_coordinate(selection.precise_y,
+			     static_cast<uint32_t>(std::max<int32_t>(selection.region.y, 0)), false);
+	normalize_coordinate(selection.precise_width, selection.region.width, true);
+	normalize_coordinate(selection.precise_height, selection.region.height, true);
+
+	const bool differs_from_full =
+		selection.region.x != 0 || selection.region.y != 0 ||
+		(logical_width > 0 ? selection.region.width != static_cast<uint32_t>(logical_width)
+				   : selection.region.width == 0) ||
+		(logical_height > 0 ? selection.region.height != static_cast<uint32_t>(logical_height)
+				    : selection.region.height == 0);
+	if (!selection.user_changed && differs_from_full) {
+		selection.user_changed = true;
+		changed = true;
+	}
+
+	if (changed && logical_width > 0 && logical_height > 0) {
+		selection.logical_width = logical_width;
+		selection.logical_height = logical_height;
+	}
+	return changed;
+}
+
+/**
  * Return the saved selection materialized at a logical output size. An
  * untouched/reset selection always means the full current output; manual
  * selections optionally retain fractional pixels while they are rescaled.
