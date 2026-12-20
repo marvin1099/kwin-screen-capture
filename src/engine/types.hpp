@@ -59,6 +59,24 @@ struct CaptureRegion {
 	uint32_t height = 0;
 };
 
+constexpr uint64_t kRegionCoordinatePrecision = 100000;
+
+/**
+ * @brief A saved output-relative selection and the logical resolution it was
+ * authored against.
+ */
+struct RegionSelection {
+	CaptureRegion region;
+	uint64_t precise_x = 0;
+	uint64_t precise_y = 0;
+	uint64_t precise_width = 0;
+	uint64_t precise_height = 0;
+	int32_t logical_width = 0;
+	int32_t logical_height = 0;
+	bool user_changed = false;
+	bool rescale_on_resolution_change = false;
+};
+
 /**
  * @brief A KWin-managed application window.
  *

@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <optional>
 #include <limits>
+#include <numeric>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -116,14 +117,118 @@ inline std::string output_name_for_attempt(const std::vector<OutputInfo> &ordere
 	return output_name_for_selector(ordered_outputs, selector).value_or(std::string(selector));
 }
 
+inline uint64_t precise_region_value(uint64_t precise, uint64_t integer)
+{
+	return precise != 0 || integer == 0 ? precise : integer * kRegionCoordinatePrecision;
+}
+
+/**
+ * Rescale a fixed-point pixel value with enough headroom to avoid losing the
+ * fractional portion on repeated mode changes.
+ */
+inline uint64_t rescale_precise_region_value(uint64_t value, int32_t from, int32_t to)
+{
+	if (from <= 0 || to <= 0)
+		return value;
+	const uint64_t maximum =
+		static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) * kRegionCoordinatePrecision;
+	const uint64_t divisor = static_cast<uint64_t>(from);
+	const uint64_t multiplier = static_cast<uint64_t>(to);
+	const uint64_t common = std::gcd(divisor, multiplier);
+	const uint64_t reduced_divisor = divisor / common;
+	const uint64_t reduced_multiplier = multiplier / common;
+	const uint64_t quotient = value / reduced_divisor;
+	const uint64_t remainder = value % reduced_divisor;
+	if (quotient > maximum / reduced_multiplier)
+		return maximum;
+	const uint64_t whole = quotient * reduced_multiplier;
+	const uint64_t fractional = (remainder * reduced_multiplier + reduced_divisor / 2) / reduced_divisor;
+	return fractional > maximum - whole ? maximum : whole + fractional;
+}
+
+inline uint32_t rounded_region_pixels(uint64_t precise)
+{
+	const uint64_t rounded = (precise + kRegionCoordinatePrecision / 2) / kRegionCoordinatePrecision;
+	return static_cast<uint32_t>(std::min<uint64_t>(rounded, std::numeric_limits<uint32_t>::max()));
+}
+
+inline uint32_t rounded_region_extent(uint64_t precise)
+{
+	return precise == 0 ? 0 : std::max<uint32_t>(rounded_region_pixels(precise), 1);
+}
+
+/**
+ * Return the saved selection materialized at a logical output size. An
+ * untouched/reset selection always means the full current output; manual
+ * selections optionally retain fractional pixels while they are rescaled.
+ */
+inline RegionSelection region_selection_at_resolution(const RegionSelection &selection, int32_t logical_width,
+						      int32_t logical_height)
+{
+	if (logical_width <= 0 || logical_height <= 0)
+		return selection;
+	RegionSelection adjusted = selection;
+	if (!selection.user_changed) {
+		adjusted.region = CaptureRegion{
+			.x = 0,
+			.y = 0,
+			.width = static_cast<uint32_t>(logical_width),
+			.height = static_cast<uint32_t>(logical_height),
+		};
+		adjusted.precise_x = 0;
+		adjusted.precise_y = 0;
+		adjusted.precise_width = static_cast<uint64_t>(logical_width) * kRegionCoordinatePrecision;
+		adjusted.precise_height = static_cast<uint64_t>(logical_height) * kRegionCoordinatePrecision;
+		adjusted.logical_width = logical_width;
+		adjusted.logical_height = logical_height;
+		return adjusted;
+	}
+	if (!selection.rescale_on_resolution_change || selection.logical_width <= 0 || selection.logical_height <= 0 ||
+	    (selection.logical_width == logical_width && selection.logical_height == logical_height))
+		return adjusted;
+
+	const uint64_t precise_width = precise_region_value(selection.precise_width, selection.region.width);
+	const uint64_t precise_height = precise_region_value(selection.precise_height, selection.region.height);
+	adjusted.precise_x = rescale_precise_region_value(
+		precise_region_value(selection.precise_x, static_cast<uint32_t>(std::max(0, selection.region.x))),
+		selection.logical_width, logical_width);
+	adjusted.precise_y = rescale_precise_region_value(
+		precise_region_value(selection.precise_y, static_cast<uint32_t>(std::max(0, selection.region.y))),
+		selection.logical_height, logical_height);
+	adjusted.precise_width = rescale_precise_region_value(precise_width, selection.logical_width, logical_width);
+	adjusted.precise_height =
+		rescale_precise_region_value(precise_height, selection.logical_height, logical_height);
+	if (precise_width > 0)
+		adjusted.precise_width = std::max<uint64_t>(adjusted.precise_width, 1);
+	if (precise_height > 0)
+		adjusted.precise_height = std::max<uint64_t>(adjusted.precise_height, 1);
+	adjusted.region = CaptureRegion{
+		.x = static_cast<int32_t>(std::min<uint32_t>(rounded_region_pixels(adjusted.precise_x),
+							     std::numeric_limits<int32_t>::max())),
+		.y = static_cast<int32_t>(std::min<uint32_t>(rounded_region_pixels(adjusted.precise_y),
+							     std::numeric_limits<int32_t>::max())),
+		.width = rounded_region_extent(adjusted.precise_width),
+		.height = rounded_region_extent(adjusted.precise_height),
+	};
+	adjusted.logical_width = logical_width;
+	adjusted.logical_height = logical_height;
+	return adjusted;
+}
+
+inline CaptureRegion region_at_resolution(const RegionSelection &selection, int32_t logical_width,
+					  int32_t logical_height)
+{
+	return region_selection_at_resolution(selection, logical_width, logical_height).region;
+}
+
 /**
  * Bind the saved crop for a physical output to this attempt and clip it to
- * that output's current logical bounds. Missing/invalid crops mean full-output
- * capture rather than reusing another monitor's rectangle.
+ * that output's current logical bounds. Untouched selections track the full
+ * output; manual selections can optionally scale from their saved resolution.
  */
 inline std::optional<CaptureRegion>
 region_for_output_attempt(const std::vector<OutputInfo> &outputs, std::string_view output_name,
-			  const std::unordered_map<std::string, CaptureRegion> &enabled_regions)
+			  const std::unordered_map<std::string, RegionSelection> &enabled_regions)
 {
 	const auto saved = enabled_regions.find(std::string(output_name));
 	if (saved == enabled_regions.end())
@@ -134,7 +239,7 @@ region_for_output_attempt(const std::vector<OutputInfo> &outputs, std::string_vi
 	if (output == outputs.end() || output->logical_width <= 0 || output->logical_height <= 0)
 		return std::nullopt;
 
-	CaptureRegion region = saved->second;
+	CaptureRegion region = region_at_resolution(saved->second, output->logical_width, output->logical_height);
 	const int32_t x = std::clamp(region.x, 0, output->logical_width - 1);
 	const int32_t y = std::clamp(region.y, 0, output->logical_height - 1);
 	const uint32_t remaining_width = static_cast<uint32_t>(output->logical_width - x);

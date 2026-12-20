@@ -231,27 +231,84 @@ bool test_output_selection()
 	OutputInfo dp1 = outputs[0];
 	dp1.logical_width = 1920;
 	dp1.logical_height = 1080;
-	const auto priority_region =
-		region_for_output_attempt({outputs[2], dp1}, "DP-1",
-					  std::unordered_map<std::string, CaptureRegion>{
-						  {"eDP-1", {.x = 10, .y = 10, .width = 100, .height = 100}},
-						  {"DP-1", {.x = 1800, .y = 900, .width = 400, .height = 300}},
-					  });
-	const auto clipped_rotated_region =
-		region_for_output_attempt({scaled_rotated}, "DP-2",
-					  std::unordered_map<std::string, CaptureRegion>{
-						  {"DP-2", {.x = 600, .y = 1000, .width = 300, .height = 500}},
-					  });
-	const auto expanded_output_region =
-		region_for_output_attempt({dp1}, "DP-1",
-					  std::unordered_map<std::string, CaptureRegion>{
-						  {"DP-1", {.x = 100, .y = 100, .width = 1500, .height = 800}},
-					  });
-	const auto dynamic_full_region =
-		region_for_output_attempt({dp1}, "DP-1",
-					  std::unordered_map<std::string, CaptureRegion>{
-						  {"DP-1", {.x = 100, .y = 100, .width = 0, .height = 0}},
-					  });
+	const auto selection = [](CaptureRegion region, int32_t logical_width, int32_t logical_height,
+				  bool user_changed = true, bool rescale = false) {
+		return RegionSelection{
+			.region = region,
+			.logical_width = logical_width,
+			.logical_height = logical_height,
+			.user_changed = user_changed,
+			.rescale_on_resolution_change = rescale,
+		};
+	};
+	const auto priority_region = region_for_output_attempt(
+		{outputs[2], dp1}, "DP-1",
+		std::unordered_map<std::string, RegionSelection>{
+			{"eDP-1", selection({.x = 10, .y = 10, .width = 100, .height = 100}, 1920, 1200)},
+			{"DP-1", selection({.x = 1800, .y = 900, .width = 400, .height = 300}, 1920, 1080)},
+		});
+	const auto clipped_rotated_region = region_for_output_attempt(
+		{scaled_rotated}, "DP-2",
+		std::unordered_map<std::string, RegionSelection>{
+			{"DP-2", selection({.x = 600, .y = 1000, .width = 300, .height = 500}, 1920, 1080)},
+		});
+	const auto expanded_output_region = region_for_output_attempt(
+		{dp1}, "DP-1",
+		std::unordered_map<std::string, RegionSelection>{
+			{"DP-1", selection({.x = 100, .y = 100, .width = 1500, .height = 800}, 1920, 1080)},
+		});
+	const auto remaining_region = region_for_output_attempt(
+		{dp1}, "DP-1",
+		std::unordered_map<std::string, RegionSelection>{
+			{"DP-1", selection({.x = 100, .y = 100, .width = 0, .height = 0}, 1920, 1080)},
+		});
+	const auto full_monitor_region = region_for_output_attempt(
+		{dp1}, "DP-1",
+		std::unordered_map<std::string, RegionSelection>{
+			{"DP-1", selection({.x = 100, .y = 100, .width = 10, .height = 10}, 1280, 720, false)},
+		});
+	RegionSelection preserved_selection = selection({.x = 1500, .y = 900, .width = 600, .height = 400}, 1920, 1080);
+	const auto clipped_preserved_region = region_for_output_attempt(
+		{OutputInfo{
+			.name = "DP-4",
+			.description = "",
+			.width = 1280,
+			.height = 720,
+			.logical_width = 1280,
+			.logical_height = 720,
+		}},
+		"DP-4", std::unordered_map<std::string, RegionSelection>{{"DP-4", preserved_selection}});
+	RegionSelection rescalable =
+		selection({.x = 100, .y = 100, .width = 900, .height = 500}, 1920, 1080, true, true);
+	rescalable.precise_x = static_cast<uint64_t>(rescalable.region.x) * kRegionCoordinatePrecision;
+	rescalable.precise_y = static_cast<uint64_t>(rescalable.region.y) * kRegionCoordinatePrecision;
+	rescalable.precise_width = static_cast<uint64_t>(rescalable.region.width) * kRegionCoordinatePrecision;
+	rescalable.precise_height = static_cast<uint64_t>(rescalable.region.height) * kRegionCoordinatePrecision;
+	const RegionSelection scaled_selection = region_selection_at_resolution(rescalable, 3440, 1440);
+	const RegionSelection restored_selection = region_selection_at_resolution(scaled_selection, 1920, 1080);
+	const auto rescaled_region = region_for_output_attempt(
+		{OutputInfo{
+			.name = "DP-3",
+			.description = "",
+			.width = 3440,
+			.height = 1440,
+			.logical_width = 3440,
+			.logical_height = 1440,
+		}},
+		"DP-3", std::unordered_map<std::string, RegionSelection>{{"DP-3", rescalable}});
+	RegionSelection tiny_rescalable = selection({.x = 0, .y = 0, .width = 2, .height = 2}, 7680, 4320, true, true);
+	tiny_rescalable.precise_width = 2 * kRegionCoordinatePrecision;
+	tiny_rescalable.precise_height = 2 * kRegionCoordinatePrecision;
+	const auto tiny_rescaled_region = region_for_output_attempt(
+		{OutputInfo{
+			.name = "DP-4",
+			.description = "",
+			.width = 1080,
+			.height = 607,
+			.logical_width = 1080,
+			.logical_height = 607,
+		}},
+		"DP-4", std::unordered_map<std::string, RegionSelection>{{"DP-4", tiny_rescalable}});
 
 	return check(selected_configured == 1, "configured output is selected exactly") &&
 	       check(selected_default == 2, "default output follows compositor arrangement") &&
@@ -284,8 +341,36 @@ bool test_output_selection()
 	       check(expanded_output_region && expanded_output_region->width == 1500 &&
 			     expanded_output_region->height == 800,
 		     "a crop is not prematurely clipped to stale output dimensions") &&
-	       check(dynamic_full_region && dynamic_full_region->width == 1820 && dynamic_full_region->height == 980,
-		     "unset crop dimensions expand to the resolved output's current bounds") &&
+	       check(remaining_region && remaining_region->x == 100 && remaining_region->y == 100 &&
+			     remaining_region->width == 1820 && remaining_region->height == 980,
+		     "zero crop dimensions expand from the selected origin") &&
+	       check(full_monitor_region && full_monitor_region->x == 0 && full_monitor_region->y == 0 &&
+			     full_monitor_region->width == 1920 && full_monitor_region->height == 1080,
+		     "the untouched full-monitor state follows current output bounds") &&
+	       check(clipped_preserved_region && clipped_preserved_region->x == 1279 &&
+			     clipped_preserved_region->y == 719 && clipped_preserved_region->width == 1 &&
+			     clipped_preserved_region->height == 1 && preserved_selection.region.x == 1500 &&
+			     preserved_selection.region.y == 900 && preserved_selection.region.width == 600 &&
+			     preserved_selection.region.height == 400,
+		     "an unscaled selection is clipped for capture without changing its saved pixels") &&
+	       check(scaled_selection.region.x == 179 && scaled_selection.region.y == 133 &&
+			     scaled_selection.region.width == 1613 && scaled_selection.region.height == 667 &&
+			     scaled_selection.precise_x !=
+				     static_cast<uint64_t>(scaled_selection.region.x) * kRegionCoordinatePrecision &&
+			     rescaled_region && rescaled_region->x == scaled_selection.region.x &&
+			     rescaled_region->y == scaled_selection.region.y &&
+			     rescaled_region->width == scaled_selection.region.width &&
+			     rescaled_region->height == scaled_selection.region.height,
+		     "rescaling updates and rounds the visible selection at the new resolution") &&
+	       check(restored_selection.region.x == 100 && restored_selection.region.y == 100 &&
+			     restored_selection.region.width == 900 && restored_selection.region.height == 500 &&
+			     restored_selection.precise_x == rescalable.precise_x &&
+			     restored_selection.precise_y == rescalable.precise_y &&
+			     restored_selection.precise_width == rescalable.precise_width &&
+			     restored_selection.precise_height == rescalable.precise_height,
+		     "fractional pixels restore the original selection after a resolution round trip") &&
+	       check(tiny_rescaled_region && tiny_rescaled_region->width == 1 && tiny_rescaled_region->height == 1,
+		     "positive rescaled crop extents that round below one pixel remain a one-pixel crop") &&
 	       check(region_stream_scale(4, scaled_rotated.scale) == 2.0 &&
 			     region_stream_scale(5, scaled_rotated.scale) == 0.0,
 		     "region streams pass scale before v5 and defer to KWin from v5") &&

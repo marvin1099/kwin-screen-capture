@@ -61,8 +61,9 @@ The archive contains the plugin and its helper binary; no build step needed.
 - Monitor and individual-window capture straight from the compositor (SDR,
   packed RGB)
 - Optional per-monitor region capture for screen mode, with a dimmed drag
-  selector, editable logical X/Y/width/height coordinates, and a full-monitor
-  Reset; window capture remains window-relative and is not cropped
+  selector, editable logical X/Y/width/height coordinates, optional resolution
+  rescaling, and a full-monitor reset; window capture remains window-relative
+  and is not cropped
 - Per-source **Capture window** checkbox switches the target selector. The
   selected monitor and window are remembered independently; unplugged
   monitors and closed windows remain selected and restore when they return
@@ -107,10 +108,14 @@ alias, then enable **Capture region**. **Select region** opens a dimmed
 ScreenShot2 image of that monitor; drag a rectangle to crop it. The logical
 X/Y/width/height fields can also be edited directly. Region coordinates and the
 enabled state are saved per physical monitor, so changing the display choice
-does not reuse another monitor's crop. **Reset** stores the full monitor and
-disables cropping. Uncheck **Capture region** to return to the full selected
-monitor. The region is sent to KWin through `stream_region`; captured frames
-continue to use the existing PipeWire and DMA-BUF/shared-memory paths.
+does not reuse another monitor's crop. Enable **Rescale selection if resolution
+changes** to scale the saved coordinates when that monitor's logical resolution
+changes; when disabled, the coordinates are preserved and KWin clips the crop
+to the output. **Full monitor (reset)** resets the selection to the full
+monitor without changing whether **Capture region** is enabled. Uncheck
+**Capture region** to return to the full selected monitor. The region is sent
+to KWin through `stream_region`; captured frames continue to use the existing
+PipeWire and DMA-BUF/shared-memory paths.
 
 The selector requires KWin's restricted ScreenShot2 D-Bus interface in
 addition to the screencast protocol. On first use, the plugin creates or updates
