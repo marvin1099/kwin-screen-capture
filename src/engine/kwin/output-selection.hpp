@@ -50,6 +50,18 @@ inline void update_logical_output_size(OutputInfo &output)
 	output.logical_height = static_cast<int32_t>((static_cast<int64_t>(height) + scale - 1) / scale);
 }
 
+/** Apply compositor-space geometry reported by xdg-output (including fractional scaling). */
+inline bool apply_logical_output_geometry(OutputInfo &output, int32_t x, int32_t y, int32_t width, int32_t height)
+{
+	if (width <= 0 || height <= 0)
+		return false;
+	output.x = x;
+	output.y = y;
+	output.logical_width = width;
+	output.logical_height = height;
+	return true;
+}
+
 /** KWin v5+ infers the scale for region streams; older versions require it explicitly. */
 inline double region_stream_scale(uint32_t screencast_version, int32_t output_scale)
 {

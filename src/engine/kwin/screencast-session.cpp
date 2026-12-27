@@ -39,6 +39,7 @@ extern "C" {
 #include <kde-output-order-v1.h>
 #include <plasma-window-management.h>
 #include <wayland-client.h>
+#include <xdg-output-unstable-v1.h>
 #include <zkde-screencast-unstable-v1.h>
 }
 
@@ -54,6 +55,7 @@ constexpr uint32_t kScreencastMaxVersion = 6;
 
 /// wl_output revision required for the name/description events we rely on.
 constexpr uint32_t kOutputMaxVersion = 4;
+constexpr uint32_t kXdgOutputMaxVersion = 3;
 
 /// Window discovery starts at this version because earlier versions do not
 /// expose the UUID-based window events used by the screencast protocol.
@@ -112,9 +114,24 @@ bool bounded_sync(struct wl_display *display, std::chrono::milliseconds timeout)
 } // namespace
 
 struct KwinScreencast::Impl {
+	struct XdgOutputGeometry {
+		int32_t x = 0;
+		int32_t y = 0;
+		int32_t width = 0;
+		int32_t height = 0;
+		bool position_received = false;
+		bool size_received = false;
+	};
+
+	struct XdgOutputBinding {
+		Impl *self = nullptr;
+		struct wl_output *output = nullptr;
+	};
+
 	struct wl_display *display = nullptr;
 	struct wl_registry *registry = nullptr;
 	struct kde_output_order_v1 *output_order = nullptr;
+	struct zxdg_output_manager_v1 *xdg_output_manager = nullptr;
 	struct zkde_screencast_unstable_v1 *screencast_manager = nullptr;
 	struct org_kde_plasma_window_management *window_manager = nullptr;
 	struct zkde_screencast_stream_unstable_v1 *stream = nullptr;
@@ -122,6 +139,9 @@ struct KwinScreencast::Impl {
 	uint32_t window_manager_version = 0;
 
 	std::map<struct wl_output *, OutputInfo> outputs;
+	std::map<struct wl_output *, struct zxdg_output_v1 *> xdg_outputs;
+	std::map<struct wl_output *, XdgOutputGeometry> xdg_output_geometries;
+	std::map<struct wl_output *, XdgOutputBinding> xdg_output_bindings;
 	std::vector<std::string> output_order_names;
 	std::vector<std::string> window_uuids;
 
@@ -142,6 +162,10 @@ struct KwinScreencast::Impl {
 			org_kde_plasma_window_management_destroy(window_manager);
 		if (output_order)
 			kde_output_order_v1_destroy(output_order);
+		for (auto &[output, xdg_output] : xdg_outputs)
+			zxdg_output_v1_destroy(xdg_output);
+		if (xdg_output_manager)
+			zxdg_output_manager_v1_destroy(xdg_output_manager);
 		for (auto &[output, info] : outputs)
 			wl_output_destroy(output);
 		if (registry)
@@ -163,6 +187,13 @@ struct KwinScreencast::Impl {
 	static void output_scale(void *data, struct wl_output *output, int32_t factor);
 	static void output_name(void *data, struct wl_output *output, const char *name);
 	static void output_description(void *data, struct wl_output *output, const char *description);
+	static void xdg_output_logical_position(void *data, struct zxdg_output_v1 *xdg_output, int32_t x, int32_t y);
+	static void xdg_output_logical_size(void *data, struct zxdg_output_v1 *xdg_output, int32_t width,
+					    int32_t height);
+	static void xdg_output_done(void *data, struct zxdg_output_v1 *xdg_output);
+	static void xdg_output_name(void *data, struct zxdg_output_v1 *xdg_output, const char *name);
+	static void xdg_output_description(void *data, struct zxdg_output_v1 *xdg_output, const char *description);
+	static void apply_xdg_output_geometry(Impl *self, struct wl_output *output);
 	static void order_output(void *data, struct kde_output_order_v1 *order, const char *output_name);
 	static void order_done(void *data, struct kde_output_order_v1 *order);
 	static void window_show_desktop_changed(void *data, struct org_kde_plasma_window_management *manager,
@@ -244,6 +275,10 @@ void KwinScreencast::Impl::registry_global(void *data, struct wl_registry *reg, 
 		self->window_manager_version = std::min(version, kWindowManagementMaxVersion);
 		self->window_manager = static_cast<struct org_kde_plasma_window_management *>(wl_registry_bind(
 			reg, name, &org_kde_plasma_window_management_interface, self->window_manager_version));
+	} else if (strcmp(interface, zxdg_output_manager_v1_interface.name) == 0) {
+		const uint32_t bind_version = std::min(version, kXdgOutputMaxVersion);
+		self->xdg_output_manager = static_cast<struct zxdg_output_manager_v1 *>(
+			wl_registry_bind(reg, name, &zxdg_output_manager_v1_interface, bind_version));
 	} else if (strcmp(interface, wl_output_interface.name) == 0) {
 		const uint32_t bind_version = std::min(version, kOutputMaxVersion);
 		auto *output = static_cast<struct wl_output *>(
@@ -294,7 +329,10 @@ void KwinScreencast::Impl::output_mode(void *data, struct wl_output *output, uin
 	}
 }
 
-void KwinScreencast::Impl::output_done(void *, struct wl_output *) {}
+void KwinScreencast::Impl::output_done(void *data, struct wl_output *output)
+{
+	apply_xdg_output_geometry(static_cast<Impl *>(data), output);
+}
 
 void KwinScreencast::Impl::output_scale(void *data, struct wl_output *output, int32_t factor)
 {
@@ -321,6 +359,50 @@ void KwinScreencast::Impl::output_description(void *data, struct wl_output *outp
 	if (it != self->outputs.end())
 		it->second.description = description;
 }
+
+void KwinScreencast::Impl::xdg_output_logical_position(void *data, struct zxdg_output_v1 *, int32_t x, int32_t y)
+{
+	auto *binding = static_cast<XdgOutputBinding *>(data);
+	auto it = binding->self->xdg_output_geometries.find(binding->output);
+	if (it == binding->self->xdg_output_geometries.end())
+		return;
+	it->second.x = x;
+	it->second.y = y;
+	it->second.position_received = true;
+}
+
+void KwinScreencast::Impl::xdg_output_logical_size(void *data, struct zxdg_output_v1 *, int32_t width,
+						   int32_t height)
+{
+	auto *binding = static_cast<XdgOutputBinding *>(data);
+	auto it = binding->self->xdg_output_geometries.find(binding->output);
+	if (it == binding->self->xdg_output_geometries.end())
+		return;
+	it->second.width = width;
+	it->second.height = height;
+	it->second.size_received = true;
+}
+
+void KwinScreencast::Impl::xdg_output_done(void *data, struct zxdg_output_v1 *)
+{
+	auto *binding = static_cast<XdgOutputBinding *>(data);
+	apply_xdg_output_geometry(binding->self, binding->output);
+}
+
+void KwinScreencast::Impl::apply_xdg_output_geometry(Impl *self, struct wl_output *output)
+{
+	const auto geometry = self->xdg_output_geometries.find(output);
+	auto info = self->outputs.find(output);
+	if (geometry == self->xdg_output_geometries.end() || info == self->outputs.end() ||
+	    !geometry->second.position_received || !geometry->second.size_received)
+		return;
+	apply_logical_output_geometry(info->second, geometry->second.x, geometry->second.y, geometry->second.width,
+				      geometry->second.height);
+}
+
+void KwinScreencast::Impl::xdg_output_name(void *, struct zxdg_output_v1 *, const char *) {}
+
+void KwinScreencast::Impl::xdg_output_description(void *, struct zxdg_output_v1 *, const char *) {}
 
 void KwinScreencast::Impl::order_output(void *data, struct kde_output_order_v1 *, const char *output_name)
 {
@@ -477,6 +559,13 @@ bool KwinScreencast::connect_to_compositor(bool setup_permissions, uint32_t sync
 		.name = Impl::output_name,
 		.description = Impl::output_description,
 	};
+	static constexpr zxdg_output_v1_listener xdg_output_listener = {
+		.logical_position = Impl::xdg_output_logical_position,
+		.logical_size = Impl::xdg_output_logical_size,
+		.done = Impl::xdg_output_done,
+		.name = Impl::xdg_output_name,
+		.description = Impl::xdg_output_description,
+	};
 	static constexpr kde_output_order_v1_listener order_listener = {
 		.output = Impl::order_output,
 		.done = Impl::order_done,
@@ -502,6 +591,19 @@ bool KwinScreencast::connect_to_compositor(bool setup_permissions, uint32_t sync
 	}
 	for (auto &[output, info] : impl_->outputs)
 		wl_output_add_listener(output, &output_listener, impl_.get());
+	if (impl_->xdg_output_manager) {
+		for (auto &[output, info] : impl_->outputs) {
+			auto *xdg_output = zxdg_output_manager_v1_get_xdg_output(impl_->xdg_output_manager, output);
+			if (!xdg_output)
+				continue;
+			impl_->xdg_outputs.emplace(output, xdg_output);
+			impl_->xdg_output_geometries.emplace(output, Impl::XdgOutputGeometry{});
+			auto [binding, inserted] =
+				impl_->xdg_output_bindings.emplace(output, Impl::XdgOutputBinding{impl_.get(), output});
+			(void)inserted;
+			zxdg_output_v1_add_listener(xdg_output, &xdg_output_listener, &binding->second);
+		}
+	}
 	if (impl_->output_order)
 		kde_output_order_v1_add_listener(impl_->output_order, &order_listener, impl_.get());
 	if (impl_->window_manager)

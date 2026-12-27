@@ -63,6 +63,7 @@ find_path(
 
 pkg_check_modules(PIPEWIRE REQUIRED IMPORTED_TARGET libpipewire-0.3>=0.3.49)
 pkg_check_modules(WAYLAND_CLIENT REQUIRED IMPORTED_TARGET wayland-client>=1.20)
+pkg_check_modules(WAYLAND_PROTOCOLS REQUIRED wayland-protocols)
 find_package(Qt6 6.9 REQUIRED COMPONENTS DBus Widgets)
 
 find_program(WAYLAND_SCANNER_EXE NAMES wayland-scanner REQUIRED)
@@ -77,6 +78,12 @@ message(STATUS "wayland-scanner: ${WAYLAND_SCANNER_EXE}")
 set(PROTOCOL_XML_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/wayland/protocols")
 set(PROTOCOL_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/wayland")
 file(MAKE_DIRECTORY "${PROTOCOL_GENERATED_DIR}")
+pkg_get_variable(WAYLAND_PROTOCOLS_DATA_DIR wayland-protocols pkgdatadir)
+set(XDG_OUTPUT_PROTOCOL_XML
+    "${WAYLAND_PROTOCOLS_DATA_DIR}/unstable/xdg-output/xdg-output-unstable-v1.xml")
+if(NOT EXISTS "${XDG_OUTPUT_PROTOCOL_XML}")
+  message(FATAL_ERROR "wayland-protocols does not provide xdg-output-unstable-v1.xml")
+endif()
 
 set(PROTOCOL_SOURCES "")
 set(PROTOCOL_HEADERS "")
@@ -106,6 +113,24 @@ foreach(
   list(APPEND PROTOCOL_HEADERS "${_header}")
   list(APPEND PROTOCOL_SOURCES "${_code}")
 endforeach()
+
+set(XDG_OUTPUT_PROTOCOL_HEADER "${PROTOCOL_GENERATED_DIR}/xdg-output-unstable-v1.h")
+set(XDG_OUTPUT_PROTOCOL_SOURCE
+    "${PROTOCOL_GENERATED_DIR}/xdg-output-unstable-v1-protocol.c")
+add_custom_command(
+  OUTPUT "${XDG_OUTPUT_PROTOCOL_HEADER}"
+  COMMAND "${WAYLAND_SCANNER_EXE}" client-header "${XDG_OUTPUT_PROTOCOL_XML}"
+          "${XDG_OUTPUT_PROTOCOL_HEADER}"
+  DEPENDS "${XDG_OUTPUT_PROTOCOL_XML}"
+  VERBATIM)
+add_custom_command(
+  OUTPUT "${XDG_OUTPUT_PROTOCOL_SOURCE}"
+  COMMAND "${WAYLAND_SCANNER_EXE}" private-code "${XDG_OUTPUT_PROTOCOL_XML}"
+          "${XDG_OUTPUT_PROTOCOL_SOURCE}"
+  DEPENDS "${XDG_OUTPUT_PROTOCOL_XML}"
+  VERBATIM)
+list(APPEND PROTOCOL_HEADERS "${XDG_OUTPUT_PROTOCOL_HEADER}")
+list(APPEND PROTOCOL_SOURCES "${XDG_OUTPUT_PROTOCOL_SOURCE}")
 
 add_custom_target(
   generate-wayland-protocols

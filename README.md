@@ -186,7 +186,7 @@ corresponding `.desktop` copy under `$XDG_DATA_HOME/applications/` (or
 ## Building (Arch)
 
 ```sh
-sudo pacman -S --needed base-devel cmake ninja pkgconf obs-studio pipewire wayland qt6-base simde
+sudo pacman -S --needed base-devel cmake ninja pkgconf obs-studio pipewire wayland wayland-protocols qt6-base simde
 cmake --preset linux-default
 cmake --build cmake-build-linux
 ```

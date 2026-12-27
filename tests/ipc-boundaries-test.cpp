@@ -241,6 +241,20 @@ bool test_output_selection()
 			.rescale_on_resolution_change = rescale,
 		};
 	};
+	OutputInfo fractional_scale_output{
+		.name = "HDMI-A-1",
+		.description = "Fractionally scaled 4K monitor",
+		.width = 3840,
+		.height = 2160,
+		.scale = 2,
+	};
+	update_logical_output_size(fractional_scale_output);
+	apply_logical_output_geometry(fractional_scale_output, 0, 0, 2327, 1309);
+	const auto fractional_scale_region = region_for_output_attempt(
+		{fractional_scale_output}, "HDMI-A-1",
+		std::unordered_map<std::string, RegionSelection>{
+			{"HDMI-A-1", selection({.x = 2200, .y = 1200, .width = 100, .height = 100}, 2327, 1309)},
+		});
 	const auto priority_region = region_for_output_attempt(
 		{outputs[2], dp1}, "DP-1",
 		std::unordered_map<std::string, RegionSelection>{
@@ -356,6 +370,11 @@ bool test_output_selection()
 	       check(clipped_rotated_region && clipped_rotated_region->x == 600 && clipped_rotated_region->y == 1000 &&
 			     clipped_rotated_region->width == 120 && clipped_rotated_region->height == 280,
 		     "a saved crop is clipped to the resolved output's current logical bounds") &&
+	       check(fractional_scale_output.logical_width == 2327 && fractional_scale_output.logical_height == 1309 &&
+			     fractional_scale_region && fractional_scale_region->x == 2200 &&
+			     fractional_scale_region->y == 1200 && fractional_scale_region->width == 100 &&
+			     fractional_scale_region->height == 100,
+		     "fractional-scale logical output geometry prevents valid lower-right regions from being clipped") &&
 	       check(expanded_output_region && expanded_output_region->width == 1500 &&
 			     expanded_output_region->height == 800,
 		     "a crop is not prematurely clipped to stale output dimensions") &&
