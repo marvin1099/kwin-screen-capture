@@ -10,7 +10,7 @@ cmake_minimum_required(VERSION 3.28)
 
 project(
   obs-kwin-capture
-  VERSION 0.4.0
+  VERSION 0.4.1
   DESCRIPTION "Direct KWin screen capture source for OBS Studio on Wayland"
   LANGUAGES C CXX)
 
